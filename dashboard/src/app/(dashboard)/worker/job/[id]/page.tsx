@@ -257,7 +257,8 @@ export default function WorkerJobDetails({ params }: { params: Promise<{ id: str
                 {dockerCommand}
               </div>
               <p className="text-[11px] text-secondary">
-                The image contains all compute strategies. To run on CPU-only machines, remove <code className="text-primary font-bold">--gpus all</code>.
+                First time on a machine? Build the image once from the repo root:{" "}
+                <code className="text-primary font-bold">docker build -t daemon-worker ./worker</code>. To run on CPU-only machines, remove <code className="text-primary font-bold">--gpus all</code>.
               </p>
             </div>
           )}
