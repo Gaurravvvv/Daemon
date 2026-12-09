@@ -29,6 +29,17 @@ if defined VENV_ACTIVATE (
     echo [WARNING] Running with system default Python.
 )
 
+python -c "import fastapi, uvicorn, motor, pydantic, redis, pika, boto3, numpy" >nul 2>&1
+if errorlevel 1 (
+    echo [..] Installing missing Orchestrator Python packages...
+    python -m pip install -r "%~dp0orchestrator\requirements.txt"
+    if errorlevel 1 (
+        echo [ERROR] Failed to install Orchestrator dependencies from orchestrator\requirements.txt.
+        pause
+        exit /b 1
+    )
+)
+
 :: 2. Boot Docker Infrastructure
 echo.
 echo ===================================================
@@ -62,8 +73,20 @@ if defined VENV_ACTIVATE (
 :: 4. Start Next.js Dashboard Frontend
 echo.
 echo ===================================================
-echo [3/3] Starting Next.js Dashboard (Frontend on port 5555)...
+echo [3/4] Starting Next.js Dashboard (Frontend on port 5555)...
 echo ===================================================
+if not exist "%~dp0dashboard\node_modules\.bin\next.cmd" (
+    echo [..] Dashboard dependencies not installed. Running npm install...
+    pushd "%~dp0dashboard"
+    call npm install
+    if errorlevel 1 (
+        popd
+        echo [ERROR] npm install failed in dashboard\. Make sure Node.js/npm is installed.
+        pause
+        exit /b 1
+    )
+    popd
+)
 start "DaeMon Dashboard" cmd /k "cd /d "%~dp0dashboard" && npm run dev -- -p 5555"
 
 :: 5. Health wait and browser launch
