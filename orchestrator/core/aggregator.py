@@ -26,6 +26,53 @@ def _extract_doc_text(record: dict, preferred_field: str = None) -> str:
             return val if isinstance(val, str) else (str(val) if val is not None else "")
     return ""
 
+def _compute_execution_stats(job: dict) -> dict:
+    """Compute participating worker count, per-worker chunks, and wall-clock execution time."""
+    workers_participated = list(job.get("workers_participated") or [])
+    worker_chunks = dict(job.get("worker_chunks") or {})
+    total_systems = int(job.get("total_systems_used") or max(len(workers_participated), len(worker_chunks)))
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    completed_at = job.get("completed_at") or now_iso
+    wall_time_s = job.get("wall_time_seconds")
+    if wall_time_s is None and job.get("created_at"):
+        try:
+            t0 = datetime.fromisoformat(str(job["created_at"]).replace("Z", "+00:00"))
+            t1 = datetime.fromisoformat(str(completed_at).replace("Z", "+00:00"))
+            if t0.tzinfo is None:
+                t0 = t0.replace(tzinfo=timezone.utc)
+            if t1.tzinfo is None:
+                t1 = t1.replace(tzinfo=timezone.utc)
+            wall_time_s = round(max(0.0, (t1 - t0).total_seconds()), 3)
+        except Exception:
+            wall_time_s = None
+
+    return {
+        "total_systems_used": total_systems,
+        "workers_participated": workers_participated,
+        "worker_chunks": worker_chunks,
+        "wall_time_seconds": wall_time_s,
+        "completed_at": completed_at,
+    }
+
+
+def _attach_execution_stats(target: dict, exec_stats: dict, compute_time_s: float) -> dict:
+    """Attach execution system counts, wall-clock seconds, and effective speedup cleanly."""
+    wall_s = exec_stats.get("wall_time_seconds")
+    effective_speedup = (
+        round(compute_time_s / wall_s, 2)
+        if (wall_s is not None and wall_s > 0 and compute_time_s > 0)
+        else None
+    )
+    target["total_systems_used"] = exec_stats["total_systems_used"]
+    target["workers_participated"] = exec_stats["workers_participated"]
+    target["worker_chunks"] = exec_stats["worker_chunks"]
+    target["wall_time_seconds"] = wall_s
+    if effective_speedup is not None:
+        target["effective_speedup"] = effective_speedup
+    return target
+
+
 class StateAggregator:
     @staticmethod
     async def stitch_results(job_id: str):
@@ -40,6 +87,7 @@ class StateAggregator:
             logger.warning(f"Job {job_id} not found for stitching.")
             return
 
+        exec_stats = _compute_execution_stats(job)
         job_type = str(job.get("job_type", "image")).lower()
         files = storage.list_results(job_id)
         
@@ -50,6 +98,10 @@ class StateAggregator:
             "job_type": job_type,
             "total_chunks": job.get("total_chunks", 0),
             "completed_chunks": job.get("completed_chunks", 0),
+            "total_systems_used": exec_stats["total_systems_used"],
+            "workers_participated": exec_stats["workers_participated"],
+            "worker_chunks": exec_stats["worker_chunks"],
+            "wall_time_seconds": exec_stats["wall_time_seconds"],
             "stitched_at": datetime.now(timezone.utc).isoformat(),
             "artifact_count": len(files)
         }
@@ -119,7 +171,7 @@ class StateAggregator:
                     retention_rate = round((total_clean_rows / max(total_input, 1)) * 100, 2)
                     col_names = audit_payloads[0].get("column_names", []) if audit_payloads else []
 
-                    cleaning_summary = {
+                    cleaning_summary = _attach_execution_stats({
                         "job_id": job_id,
                         "job_name": job.get("job_name", ""),
                         "dataset_type": "Structured (CSV)",
@@ -134,7 +186,7 @@ class StateAggregator:
                         "aggregate_cluster_throughput_rows_per_sec": avg_throughput,
                         "total_columns": len(col_names),
                         "columns": col_names
-                    }
+                    }, exec_stats, total_compute_time)
                     zf.writestr("cleaning_audit_summary.json", json.dumps(cleaning_summary, indent=2).encode("utf-8"))
                     summary_metadata["cleaning_summary"] = cleaning_summary
                     summary_metadata["clean_rows"] = total_clean_rows
@@ -255,7 +307,7 @@ class StateAggregator:
                             merged_preview_samples.append(dropped_pool[d_idx])
                             d_idx += 1
 
-                    cleaning_summary = {
+                    cleaning_summary = _attach_execution_stats({
                         "job_id": job_id,
                         "job_name": job.get("job_name", ""),
                         "dataset_type": "Unstructured (Text/JSONL)",
@@ -275,7 +327,7 @@ class StateAggregator:
                         "total_cleaning_time_seconds": total_compute_time,
                         "aggregate_cluster_throughput_docs_per_sec": avg_throughput,
                         "preview_samples": merged_preview_samples[:10],
-                    }
+                    }, exec_stats, total_compute_time)
                     zf.writestr("cleaning_audit_summary.json", json.dumps(cleaning_summary, indent=2).encode("utf-8"))
                     summary_metadata["cleaning_summary"] = cleaning_summary
                     summary_metadata["documents_retained"] = total_retained_docs
@@ -372,8 +424,14 @@ class StateAggregator:
                 "progress": 100,
                 "final_result_url": final_url,
                 "stitched": True,
-                "stitched_at": datetime.now(timezone.utc).isoformat()
+                "stitched_at": datetime.now(timezone.utc).isoformat(),
+                "completed_at": exec_stats["completed_at"],
+                "total_systems_used": exec_stats["total_systems_used"],
+                "workers_participated": exec_stats["workers_participated"],
+                "worker_chunks": exec_stats["worker_chunks"],
             }
+            if exec_stats["wall_time_seconds"] is not None:
+                update_doc["wall_time_seconds"] = exec_stats["wall_time_seconds"]
             if "cleaning_summary" in summary_metadata:
                 update_doc["audit_summary"] = summary_metadata["cleaning_summary"]
                 if "preview_samples" in summary_metadata["cleaning_summary"]:
@@ -383,6 +441,14 @@ class StateAggregator:
                 {"job_id": job_id},
                 {"$set": update_doc}
             )
+
+            sys_count = exec_stats["total_systems_used"]
+            wall_label = (
+                f"{exec_stats['wall_time_seconds']}s wall time"
+                if exec_stats["wall_time_seconds"] is not None
+                else "completed"
+            )
+            exec_note = f"Across {sys_count} system(s) in {wall_label}."
 
             # Emit success event to timeline
             if "cleaning_summary" in summary_metadata:
@@ -394,13 +460,13 @@ class StateAggregator:
                         f"({audit['low_quality_docs_dropped']} low-quality, "
                         f"{audit['total_duplicates_removed']} duplicates, "
                         f"{audit['total_pii_entities_masked']} PII scrubbed, "
-                        f"~{audit['estimated_token_count']} tokens). "
+                        f"~{audit['estimated_token_count']} tokens). {exec_note} "
                         f"Deliverable ready for download."
                     )
                 else:
-                    msg = f"Dataset cleaning complete! {audit['total_clean_rows']} clean rows produced ({audit['total_duplicates_removed']} duplicates dropped, {audit['total_pii_entities_masked']} PII scrubbed, {audit['total_null_cells_sanitized']} nulls sanitized). Deliverable ready for download."
+                    msg = f"Dataset cleaning complete! {audit['total_clean_rows']} clean rows produced ({audit['total_duplicates_removed']} duplicates dropped, {audit['total_pii_entities_masked']} PII scrubbed, {audit['total_null_cells_sanitized']} nulls sanitized). {exec_note} Deliverable ready for download."
             else:
-                msg = f"Artifacts successfully stitched into master archive ({len(files)} files, {len(master_zip_bytes)//1024} KB). Ready for download."
+                msg = f"Artifacts successfully stitched into master archive ({len(files)} files, {len(master_zip_bytes)//1024} KB). {exec_note} Ready for download."
 
             event = {
                 "job_id": job_id,

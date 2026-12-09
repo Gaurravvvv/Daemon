@@ -181,12 +181,16 @@ def test_text_pipeline_e2e():
             assert "drop_reasons" in chunk_audit
             assert "preview_samples" in chunk_audit
 
+        from datetime import datetime, timedelta, timezone
         fake_db = _FakeDB({
             "job_id": job_id,
             "job_name": "E2E Text Benchmark",
             "job_type": "text_cleaning",
             "total_chunks": len(tasks),
             "completed_chunks": len(tasks),
+            "workers_participated": ["node-01", "node-02"],
+            "worker_chunks": {"node-01": 1, "node-02": 1},
+            "created_at": (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat(),
             "rules": rules,
         })
         db.db = fake_db
@@ -240,13 +244,27 @@ def test_text_pipeline_e2e():
             assert summary["drop_reasons"]["high_symbol_ratio"] == 1
             assert summary["drop_reasons"]["empty_or_invalid_json"] == 1
             assert 1 <= len(summary["preview_samples"]) <= 10
+            assert summary["total_systems_used"] == 2
+            assert summary["workers_participated"] == ["node-01", "node-02"]
+            assert summary["worker_chunks"] == {"node-01": 1, "node-02": 1}
+            assert summary["wall_time_seconds"] is not None and summary["wall_time_seconds"] >= 1.5
+            assert "effective_speedup" in summary
+
+            manifest = json.loads(zf.read("MANIFEST.json").decode("utf-8"))
+            assert manifest["total_systems_used"] == 2
+            assert manifest["workers_participated"] == ["node-01", "node-02"]
+            assert manifest["worker_chunks"] == {"node-01": 1, "node-02": 1}
+            assert manifest["wall_time_seconds"] == summary["wall_time_seconds"]
 
         persisted_job = fake_db.jobs.jobs[job_id]
         assert persisted_job["status"] == "completed"
+        assert persisted_job["total_systems_used"] == 2
+        assert persisted_job["wall_time_seconds"] == summary["wall_time_seconds"]
         assert persisted_job["audit_summary"]["documents_retained"] == 4
         assert len(persisted_job["preview_samples"]) <= 10
         assert len(fake_db.job_events.events) == 1
         assert "Unstructured (Text/JSONL) Corpus Cleaning finished" in fake_db.job_events.events[0]["message"]
+        assert "Across 2 system(s) in" in fake_db.job_events.events[0]["message"]
     finally:
         orch_storage.upload_bytes = orig_orch_upload_bytes
         orch_storage.list_results = orig_orch_list_results

@@ -81,8 +81,27 @@ class _FakeJobsCollection:
     async def update_one(self, query: dict, update: dict):
         job_id = query.get("job_id")
         for doc in self.docs:
-            if doc.get("job_id") == job_id and "$set" in update:
+            if doc.get("job_id") != job_id:
+                continue
+            if "$set" in update:
                 doc.update(update["$set"])
+            if "$inc" in update:
+                for key, delta in update["$inc"].items():
+                    if "." in key:
+                        parent, child = key.split(".", 1)
+                        nested = doc.setdefault(parent, {})
+                        nested[child] = nested.get(child, 0) + delta
+                    else:
+                        doc[key] = doc.get(key, 0) + delta
+            if "$addToSet" in update:
+                for key, val in update["$addToSet"].items():
+                    arr = doc.setdefault(key, [])
+                    if val not in arr:
+                        arr.append(val)
+
+    async def find_one_and_update(self, query: dict, update: dict, return_document: bool = False):
+        await self.update_one(query, update)
+        return await self.find_one(query)
 
 
 class _FakeEventsCollection:
@@ -318,3 +337,59 @@ def test_jobs_list_projection_preview_and_download_routes(route_client):
     assert dl_resp.headers["content-type"] == "application/zip"
     with zipfile.ZipFile(io.BytesIO(dl_resp.content), "r") as zf:
         assert "cleaned_corpus_job-9999.jsonl" in zf.namelist()
+
+
+def test_task_complete_tracks_systems_and_wall_time(route_client, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    import core.aggregator as agg_mod
+
+    client, fake_db, _, _ = route_client
+    stitched_jobs = []
+
+    async def _fake_stitch(jid: str):
+        stitched_jobs.append(jid)
+
+    monkeypatch.setattr(agg_mod.StateAggregator, "stitch_results", staticmethod(_fake_stitch))
+
+    started_at = (datetime.now(timezone.utc) - timedelta(seconds=4)).isoformat()
+    fake_db.db.jobs.docs.append({
+        "_id": "oid-stats-1",
+        "job_id": "job-stats-1",
+        "job_name": "Multi-Node Evaluation Job",
+        "job_type": "text_cleaning",
+        "pool_id": "public_pool",
+        "status": "processing",
+        "total_chunks": 3,
+        "completed_chunks": 0,
+        "failed_chunks": 0,
+        "workers_participated": [],
+        "worker_chunks": {},
+        "created_at": started_at,
+    })
+
+    for idx, wid in enumerate(("node-alpha.local", "node-beta", "node-alpha.local")):
+        resp = client.post(
+            "/api/v1/jobs/job-stats-1/task_complete",
+            json={
+                "total_chunks": 3,
+                "chunk_index": idx,
+                "status": "success",
+                "worker_id": wid,
+            },
+        )
+        assert resp.status_code == 200
+
+    final_body = resp.json()
+    assert final_body["progress"] == 100
+    assert final_body["total_systems_used"] == 2
+    assert stitched_jobs == ["job-stats-1"]
+
+    job_resp = client.get("/api/v1/jobs/job-stats-1")
+    assert job_resp.status_code == 200
+    stored = job_resp.json()
+    assert stored["completed_chunks"] == 3
+    assert stored["total_systems_used"] == 2
+    assert set(stored["workers_participated"]) == {"node-alpha.local", "node-beta"}
+    assert stored["worker_chunks"] == {"node-alpha_local": 2, "node-beta": 1}
+    assert stored["completed_at"] is not None
+    assert stored["wall_time_seconds"] >= 3.0

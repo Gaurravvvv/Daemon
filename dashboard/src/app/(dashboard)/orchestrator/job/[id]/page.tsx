@@ -308,8 +308,8 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
             </div>
           </div>
           
-          {/* 4 Metadata Cards in 1 Row */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          {/* 6 Metadata Cards in 2x3 Grid */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
             <div className="card-interactive bg-surface border border-border-base p-2.5 rounded-[10px] flex flex-col justify-between shadow-sm min-h-[72px]">
               <span className="micro-label text-secondary text-[10px] mb-1">Strategy</span>
               <span className="ide-chip self-start font-medium text-foreground text-[11px] truncate max-w-full">
@@ -342,6 +342,55 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
               <span className="kpi-numeral text-base text-foreground mt-0.5">
                 {job?.completed_chunks || 0} / {job?.total_chunks || 10}
               </span>
+            </div>
+
+            <div
+              className="card-interactive bg-surface border border-border-base p-2.5 rounded-[10px] flex flex-col justify-between shadow-sm min-h-[72px]"
+              title={
+                job?.worker_chunks && Object.keys(job.worker_chunks).length > 0
+                  ? Object.entries(job.worker_chunks)
+                      .map(([wid, cnt]) => `${wid}: ${cnt} chunk${Number(cnt) === 1 ? "" : "s"}`)
+                      .join("\n")
+                  : (job?.workers_participated?.join(", ") || "Waiting for workers")
+              }
+            >
+              <span className="micro-label text-secondary text-[10px] mb-1">Systems Worked</span>
+              <div className="flex items-baseline gap-1.5 mt-0.5">
+                <span className="kpi-numeral text-base text-foreground">
+                  {job?.total_systems_used ?? job?.workers_participated?.length ?? 0}
+                </span>
+                <span className="text-[11px] font-mono text-secondary">
+                  {(job?.total_systems_used ?? job?.workers_participated?.length ?? 0) === 1 ? "node" : "nodes"}
+                </span>
+              </div>
+              {job?.workers_participated?.length > 0 && (
+                <span className="text-[10px] font-mono text-secondary truncate max-w-full mt-0.5">
+                  {job.workers_participated.join(", ")}
+                </span>
+              )}
+            </div>
+
+            <div className="card-interactive bg-surface border border-border-base p-2.5 rounded-[10px] flex flex-col justify-between shadow-sm min-h-[72px]">
+              <span className="micro-label text-secondary text-[10px] mb-1">Total Time</span>
+              <div className="flex items-baseline gap-1.5 mt-0.5">
+                <span className="kpi-numeral text-base text-foreground">
+                  {job?.wall_time_seconds != null
+                    ? `${job.wall_time_seconds}s`
+                    : job?.audit_summary?.total_cleaning_time_seconds != null
+                      ? `${job.audit_summary.total_cleaning_time_seconds}s`
+                      : "--"}
+                </span>
+                {job?.audit_summary?.effective_speedup != null && Number(job.audit_summary.effective_speedup) > 1 && (
+                  <span className="text-[10px] font-mono text-success-emerald">
+                    {job.audit_summary.effective_speedup}x
+                  </span>
+                )}
+              </div>
+              {job?.audit_summary?.total_cleaning_time_seconds != null && (
+                <span className="text-[10px] font-mono text-secondary truncate max-w-full mt-0.5">
+                  Compute: {job.audit_summary.total_cleaning_time_seconds}s
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -402,7 +451,9 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
                   </span>
                   <span className="flex items-center gap-1.5">
                     <span className="material-symbols-outlined text-[14px]">timer</span>
-                    Time: {job.audit_summary.total_cleaning_time_seconds}s
+                    {job?.wall_time_seconds != null
+                      ? `Wall: ${job.wall_time_seconds}s | Compute: ${job.audit_summary.total_cleaning_time_seconds}s`
+                      : `Time: ${job.audit_summary.total_cleaning_time_seconds}s`}
                   </span>
                 </div>
 
@@ -471,7 +522,9 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
                   </span>
                   <span className="flex items-center gap-1.5">
                     <span className="material-symbols-outlined text-[14px]">timer</span>
-                    Time: {job.audit_summary.total_cleaning_time_seconds}s
+                    {job?.wall_time_seconds != null
+                      ? `Wall: ${job.wall_time_seconds}s | Compute: ${job.audit_summary.total_cleaning_time_seconds}s`
+                      : `Time: ${job.audit_summary.total_cleaning_time_seconds}s`}
                   </span>
                 </div>
               </>

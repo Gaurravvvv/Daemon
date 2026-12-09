@@ -32,9 +32,21 @@ if defined VENV_ACTIVATE (
 :: 2. Boot Docker Infrastructure
 echo.
 echo ===================================================
-echo [1/4] Starting Docker Infrastructure (RabbitMQ, Redis, MinIO, Mongo)...
+echo [1/4] Checking Docker Daemon and Starting Infrastructure (RabbitMQ, Redis, MinIO, Mongo)...
 echo ===================================================
+docker info >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] Docker Desktop is not running!
+    echo Please launch Docker Desktop first, wait until the Engine is ready, then re-run start_grid.bat.
+    pause
+    exit /b 1
+)
 docker-compose up -d
+if errorlevel 1 (
+    echo [ERROR] docker-compose failed to start required infrastructure services.
+    pause
+    exit /b 1
+)
 
 :: 3. Start FastAPI Orchestrator Backend
 echo.

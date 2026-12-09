@@ -32,6 +32,33 @@ from services.database import db
 router = APIRouter(prefix="/api/v1")
 logger = logging.getLogger(__name__)
 
+def _compute_wall_time_seconds(started_at: Optional[str], completed_at: str) -> Optional[float]:
+    """Return elapsed wall-clock seconds between ISO timestamps, or None if unavailable."""
+    if not started_at:
+        return None
+    try:
+        t0 = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+        t1 = datetime.fromisoformat(completed_at.replace("Z", "+00:00"))
+        if t0.tzinfo is None:
+            t0 = t0.replace(tzinfo=timezone.utc)
+        if t1.tzinfo is None:
+            t1 = t1.replace(tzinfo=timezone.utc)
+        return round(max(0.0, (t1 - t0).total_seconds()), 3)
+    except Exception:
+        return None
+
+
+def _worker_completion_update(worker_id: Optional[str], inc_field: str) -> Dict[str, Any]:
+    """Build atomic MongoDB update operator recording chunk count and participating system ID."""
+    update_ops: Dict[str, Any] = {"$inc": {inc_field: 1}}
+    cleaned_wid = (worker_id or "").strip()
+    if cleaned_wid:
+        safe_wid = cleaned_wid.replace(".", "_").replace("$", "_")
+        update_ops["$inc"][f"worker_chunks.{safe_wid}"] = 1
+        update_ops["$addToSet"] = {"workers_participated": cleaned_wid}
+    return update_ops
+
+
 def _normalize_job_type(raw_type: str) -> str:
     """Normalize polymorphic job type strings across dashboard, schemas, and workers."""
     cleaned = str(raw_type).lower().strip()
@@ -143,7 +170,10 @@ async def submit_job(job_request: JobSubmitRequest):
         "total_chunks": split_count,
         "completed_chunks": 0,
         "failed_chunks": 0,
+        "workers_participated": [],
+        "worker_chunks": {},
         "rules": persisted_rules,
+        "created_at": datetime.now(timezone.utc).isoformat(),
     }
     await db.db.jobs.insert_one(job_doc)
     
@@ -229,6 +259,8 @@ async def upload_and_submit(
         "total_chunks": partitions,
         "completed_chunks": 0,
         "failed_chunks": 0,
+        "workers_participated": [],
+        "worker_chunks": {},
         "rules": cleaning_rules,
         "created_at": datetime.now(timezone.utc).isoformat()
     }
@@ -343,7 +375,7 @@ async def task_complete(job_id: str, req: TaskCompleteRequest):
     if req.status == "failed":
         result = await db.db.jobs.find_one_and_update(
             {"job_id": job_id},
-            {"$inc": {"failed_chunks": 1}},
+            _worker_completion_update(req.worker_id, "failed_chunks"),
             return_document=True
         )
         failed_count = result.get("failed_chunks", 1)
@@ -359,7 +391,17 @@ async def task_complete(job_id: str, req: TaskCompleteRequest):
 
         if completed_count + failed_count >= total:
             status = "completed" if completed_count > 0 else "failed"
-            await db.db.jobs.update_one({"job_id": job_id}, {"$set": {"status": status}})
+            completed_at_iso = datetime.now(timezone.utc).isoformat()
+            wall_time_s = _compute_wall_time_seconds(result.get("created_at") or job.get("created_at"), completed_at_iso)
+            workers_used = result.get("workers_participated") or []
+            finish_set: Dict[str, Any] = {
+                "status": status,
+                "completed_at": completed_at_iso,
+                "total_systems_used": len(workers_used),
+            }
+            if wall_time_s is not None:
+                finish_set["wall_time_seconds"] = wall_time_s
+            await db.db.jobs.update_one({"job_id": job_id}, {"$set": finish_set})
             if completed_count > 0:
                 await StateAggregator.stitch_results(job_id)
 
@@ -368,7 +410,7 @@ async def task_complete(job_id: str, req: TaskCompleteRequest):
     # Case B: Task Succeeded
     result = await db.db.jobs.find_one_and_update(
         {"job_id": job_id},
-        {"$inc": {"completed_chunks": 1}},
+        _worker_completion_update(req.worker_id, "completed_chunks"),
         return_document=True
     )
     
@@ -376,18 +418,29 @@ async def task_complete(job_id: str, req: TaskCompleteRequest):
     failed = result.get("failed_chunks", 0)
     new_progress = min(100, int(round((completed / total) * 100)))
     
-    update_data = {"progress": new_progress}
+    update_data: Dict[str, Any] = {"progress": new_progress}
     if completed + failed >= total or new_progress >= 100:
         new_progress = 100
+        completed_at_iso = datetime.now(timezone.utc).isoformat()
+        wall_time_s = _compute_wall_time_seconds(result.get("created_at") or job.get("created_at"), completed_at_iso)
+        workers_used = result.get("workers_participated") or []
         update_data["progress"] = 100
         update_data["status"] = "completed"
+        update_data["completed_at"] = completed_at_iso
+        update_data["total_systems_used"] = len(workers_used)
+        if wall_time_s is not None:
+            update_data["wall_time_seconds"] = wall_time_s
         await db.db.jobs.update_one({"job_id": job_id}, {"$set": update_data})
         # Trigger background state stitcher
         await StateAggregator.stitch_results(job_id)
     else:
         await db.db.jobs.update_one({"job_id": job_id}, {"$set": update_data})
 
-    return {"status": "success", "progress": new_progress}
+    return {
+        "status": "success",
+        "progress": new_progress,
+        "total_systems_used": len(result.get("workers_participated") or []),
+    }
 
 # ── Event Log Endpoints ──
 

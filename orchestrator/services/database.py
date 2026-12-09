@@ -13,7 +13,11 @@ db = MongoDB()
 async def connect_to_mongo():
     logger.info("Connecting to MongoDB...")
     mongo_uri = os.environ.get("MONGO_URI", "mongodb://localhost:27017")
-    db.client = AsyncIOMotorClient(mongo_uri)
+    db.client = AsyncIOMotorClient(
+        mongo_uri,
+        serverSelectionTimeoutMS=3000,
+        connectTimeoutMS=3000,
+    )
     db.db = db.client.daemon_grid
     logger.info("Successfully connected to MongoDB.")
 
