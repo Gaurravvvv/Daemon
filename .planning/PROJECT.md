@@ -1,9 +1,9 @@
 # DaeMon: Project Blueprint (`PROJECT.md`)
 
-> **Project Name:** DaeMon (Distributed Compute Grid)  
+> **Project Name:** DaeMon (Distributed Compute Grid & Data Cleaning Engine)  
 > **Repository:** `Gaurravvvv/Daemon`  
-> **Current Version:** v1.0.0-beta  
-> **Status:** Active Implementation (~70% Complete)  
+> **Current Version:** v1.2.0-etl  
+> **Status:** Active Implementation (Milestone-ETL Phases 1 & 2 Complete & Verified)  
 > **Capstone Context:** Final Year B.E. Project, Department of Artificial Intelligence & Data Science, MET Bhujbal Knowledge City, Institute of Engineering, Nashik, India.  
 
 ---
@@ -30,7 +30,7 @@
 
 ## 3. High-Level Subsystems Inventory
 
-1. **Control Plane (`orchestrator/`):** FastAPI master coordinator, Task Splitter, State Aggregator, MongoDB database, Redis cache.
-2. **Decoupled Transport Plane:** RabbitMQ message broker for control manifests; MinIO S3 object storage for binary payloads.
-3. **Execution Plane (`worker/`):** Python daemon, CuPy CUDA 12.4 GPU acceleration, NumPy BLAS CPU engine, strategy plugins.
-4. **Presentation & Telemetry Tier (`dashboard/`):** Next.js 15+ App Router, Tailwind CSS dark terminal UI, multi-role portal.
+1. **Control Plane (`orchestrator/`):** FastAPI master coordinator, streaming `CSVSplitter` & document-aware `TextSplitter`, `StateAggregator` with cross-chunk deduplication and audit synthesis, MongoDB metadata persistence, and Redis lease cache.
+2. **Decoupled Transport Plane:** RabbitMQ message broker for control manifests (`~1 KB` JSON); MinIO S3 object storage for raw datasets, sliced chunks, and stitched ZIP deliverables.
+3. **Execution Plane (`worker/`):** Headless Python/Docker daemon supporting `csv_cleaning`, zero-dependency stdlib `text_cleaning`, CUDA 12.4 + CuPy GPU kernels, and NumPy CPU fallbacks.
+4. **Presentation & Telemetry Tier (`dashboard/`):** Next.js 16 App Router UI (`port 5555`), light/dark theme tokens, custom portaled `StyledSelect` controls, rule configurators, noise drop-reason histograms, XSS-safe Dirty vs Clean previews, and multi-role worker onboarding.

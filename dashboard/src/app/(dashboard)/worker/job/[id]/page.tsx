@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useRef, use } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { StyledSelect } from "@/components/styled-select";
 
 interface EventLog {
   timestamp: string;
@@ -277,17 +278,19 @@ export default function WorkerJobDetails({ params }: { params: Promise<{ id: str
           </div>
 
           <div className="flex items-center gap-2">
-            <select
+            <StyledSelect
+              size="compact"
+              alignMenu="right"
               value={levelFilter}
-              onChange={(e) => setLevelFilter(e.target.value)}
-              className="h-7 bg-surface border border-border-base text-[10px] font-mono text-secondary rounded-[6px] px-2 focus:outline-none focus:border-primary cursor-pointer"
-            >
-              <option value="ALL">All Levels</option>
-              <option value="INFO">Info</option>
-              <option value="SUCCESS">Success</option>
-              <option value="WARNING">Warning</option>
-              <option value="ERROR">Error</option>
-            </select>
+              onChange={(val) => setLevelFilter(val)}
+              options={[
+                { value: "ALL", label: "All Levels" },
+                { value: "INFO", label: "Info" },
+                { value: "SUCCESS", label: "Success" },
+                { value: "WARNING", label: "Warning" },
+                { value: "ERROR", label: "Error" },
+              ]}
+            />
 
             <button
               onClick={copyAllLogs}

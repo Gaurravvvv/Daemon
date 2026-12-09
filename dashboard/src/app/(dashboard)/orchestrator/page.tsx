@@ -3,6 +3,7 @@
 import { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { StyledSelect } from "@/components/styled-select";
 
 export default function OrchestratorDashboard() {
   const router = useRouter();
@@ -45,13 +46,35 @@ export default function OrchestratorDashboard() {
     setIsSubmitting(true);
     
     const formData = new FormData(e.currentTarget);
-    const rules = {
-      deduplicate: formData.get("rule_dedup") === "on",
-      standardize_nulls: formData.get("rule_nulls") === "on",
-      redact_pii: formData.get("rule_pii") === "on",
-      standardize_dates: formData.get("rule_dates") === "on",
-      clean_headers: true
-    };
+    const activeStrategy = String(formData.get("job_type") || selectedJobType);
+    const rules =
+      activeStrategy === "text_cleaning"
+        ? (() => {
+            const parsedMinWords = Number(formData.get("rule_text_min_words") || 30);
+            const textFieldRaw = String(formData.get("rule_text_field") || "").trim();
+            const scrubPii = formData.get("rule_text_pii") === "on";
+            return {
+              strip_html: formData.get("rule_text_html") === "on",
+              remove_boilerplate: formData.get("rule_text_boilerplate") === "on",
+              normalize_unicode: formData.get("rule_text_unicode") === "on",
+              quality_filter: formData.get("rule_text_quality") === "on",
+              redact_pii: scrubPii,
+              scrub_pii: scrubPii,
+              deduplicate: formData.get("rule_text_dedup") === "on",
+              min_words:
+                Number.isFinite(parsedMinWords) && parsedMinWords >= 1
+                  ? parsedMinWords
+                  : 30,
+              text_field: textFieldRaw || null,
+            };
+          })()
+        : {
+            deduplicate: formData.get("rule_dedup") === "on",
+            standardize_nulls: formData.get("rule_nulls") === "on",
+            redact_pii: formData.get("rule_pii") === "on",
+            standardize_dates: formData.get("rule_dates") === "on",
+            clean_headers: true,
+          };
     formData.append("rules_json", JSON.stringify(rules));
     
     try {
@@ -112,6 +135,14 @@ export default function OrchestratorDashboard() {
       case "tabular":
       case "data_cleaning":
         return "CSV Cleaning";
+      case "text_cleaning":
+      case "text":
+      case "jsonl":
+      case "ndjson":
+      case "unstructured":
+      case "corpus":
+      case "llm_prep":
+        return "Text / LLM Corpus";
       case "math":
       case "matrix":
       case "matrix_multiplication":
@@ -174,34 +205,88 @@ export default function OrchestratorDashboard() {
               <div className="space-y-3">
                 <div>
                   <label className="micro-label text-secondary block mb-1.5">Workload Strategy</label>
-                  <select 
-                    name="job_type" 
+                  <StyledSelect
+                    name="job_type"
                     value={selectedJobType}
-                    onChange={(e) => setSelectedJobType(e.target.value)}
-                    className="w-full h-10 bg-surface border border-border-base px-3 text-xs sm:text-sm font-sans text-foreground focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary rounded-[8px] cursor-pointer"
-                  >
-                    <option value="csv_cleaning">Structured CSV Dataset Cleaning (Schema-Agnostic)</option>
-                    <option value="math">Distributed Matrix Multiplication</option>
-                    <option value="image">Image Processing and Edge Detection</option>
-                    <option value="crypto">Cryptographic Search and Proof-of-Work</option>
-                  </select>
+                    onChange={(val) => setSelectedJobType(val)}
+                    options={[
+                      {
+                        value: "csv_cleaning",
+                        label: "Structured CSV Dataset Cleaning",
+                        badge: "Schema-Agnostic",
+                        description: "Clean headers, deduplicate rows, redact PII, and normalize dates",
+                      },
+                      {
+                        value: "text_cleaning",
+                        label: "Unstructured Text / JSONL Cleaning",
+                        badge: "LLM & RAG Prep",
+                        description: "Strip HTML/boilerplate, filter noise, scrub secrets, and stitch corpus",
+                      },
+                      {
+                        value: "math",
+                        label: "Distributed Matrix Multiplication",
+                        badge: "BLAS / CUDA",
+                        description: "Parallelize partitioned block matrix dot-product workloads",
+                      },
+                      {
+                        value: "image",
+                        label: "Image Processing & Edge Detection",
+                        badge: "2D Spatial",
+                        description: "Distributed Sobel convolution and contrast enhancement filters",
+                      },
+                      {
+                        value: "crypto",
+                        label: "Cryptographic Search & Proof-of-Work",
+                        badge: "SHA-256",
+                        description: "Parallel nonce keyspace search across edge workers",
+                      },
+                    ]}
+                  />
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="micro-label text-secondary block mb-1.5">Target Worker Pool</label>
-                    <select name="pool_id" className="w-full h-10 bg-surface border border-border-base px-3 text-xs sm:text-sm font-sans text-foreground focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary rounded-[8px] cursor-pointer">
-                      <option value="public_pool">Public_pool (Open Compute Grid)</option>
-                      <option value="private_cluster_01">Private_cluster_01 (Dedicated Nodes)</option>
-                    </select>
+                    <StyledSelect
+                      name="pool_id"
+                      defaultValue="public_pool"
+                      options={[
+                        {
+                          value: "public_pool",
+                          label: "Public_pool",
+                          description: "Open volunteer compute grid",
+                        },
+                        {
+                          value: "private_cluster_01",
+                          label: "Private_cluster_01",
+                          description: "Dedicated passkey-isolated nodes",
+                        },
+                      ]}
+                    />
                   </div>
                   <div>
                     <label className="micro-label text-secondary block mb-1.5">Compute Acceleration Mode</label>
-                    <select name="compute_mode" className="w-full h-10 bg-surface border border-border-base px-3 text-xs sm:text-sm font-sans text-foreground focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary rounded-[8px] cursor-pointer">
-                      <option value="any">Any (Hybrid CPU/GPU)</option>
-                      <option value="gpu_only">GPU Accelerated (CUDA)</option>
-                      <option value="cpu_only">CPU Only (NumPy)</option>
-                    </select>
+                    <StyledSelect
+                      name="compute_mode"
+                      defaultValue="any"
+                      options={[
+                        {
+                          value: "any",
+                          label: "Any (Hybrid CPU/GPU)",
+                          description: "Dispatch to fastest available node",
+                        },
+                        {
+                          value: "gpu_only",
+                          label: "GPU Accelerated (CUDA)",
+                          description: "Require NVIDIA CUDA-enabled workers",
+                        },
+                        {
+                          value: "cpu_only",
+                          label: "CPU Only (NumPy)",
+                          description: "Route strictly to CPU worker processes",
+                        },
+                      ]}
+                    />
                   </div>
                 </div>
               </div>
@@ -249,9 +334,95 @@ export default function OrchestratorDashboard() {
                 </div>
               )}
 
+              {/* Distributed Text Cleaning Rules (LLM & RAG Prep) */}
+              {selectedJobType === "text_cleaning" && (
+                <div className="p-4 bg-surface-container/60 rounded-[12px] border border-border-base space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="micro-label text-primary font-bold">Distributed Text Cleaning Rules (LLM &amp; RAG Prep)</span>
+                    <span className="text-[10px] font-mono text-secondary px-2 py-0.5 rounded bg-surface border border-border-base">LLM Prep Engine</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <label className="flex items-start gap-2.5 p-2.5 rounded-[8px] bg-surface border border-border-base/70 hover:border-primary/50 transition-colors cursor-pointer group">
+                      <input type="checkbox" name="rule_text_html" defaultChecked className="mt-0.5 accent-primary h-4 w-4 rounded cursor-pointer shrink-0" />
+                      <div className="min-w-0">
+                        <span className="font-sans font-medium text-xs text-foreground group-hover:text-primary transition-colors block">Strip HTML &amp; Scripts</span>
+                        <span className="font-sans text-[11px] text-secondary leading-tight block mt-0.5">Removes markup, script/style blocks, and decodes entities</span>
+                      </div>
+                    </label>
+
+                    <label className="flex items-start gap-2.5 p-2.5 rounded-[8px] bg-surface border border-border-base/70 hover:border-primary/50 transition-colors cursor-pointer group">
+                      <input type="checkbox" name="rule_text_boilerplate" defaultChecked className="mt-0.5 accent-primary h-4 w-4 rounded cursor-pointer shrink-0" />
+                      <div className="min-w-0">
+                        <span className="font-sans font-medium text-xs text-foreground group-hover:text-primary transition-colors block">Remove Boilerplate &amp; Nav</span>
+                        <span className="font-sans text-[11px] text-secondary leading-tight block mt-0.5">Filters cookie banners, navigation bars, and footer notices</span>
+                      </div>
+                    </label>
+
+                    <label className="flex items-start gap-2.5 p-2.5 rounded-[8px] bg-surface border border-border-base/70 hover:border-primary/50 transition-colors cursor-pointer group">
+                      <input type="checkbox" name="rule_text_unicode" defaultChecked className="mt-0.5 accent-primary h-4 w-4 rounded cursor-pointer shrink-0" />
+                      <div className="min-w-0">
+                        <span className="font-sans font-medium text-xs text-foreground group-hover:text-primary transition-colors block">Normalize Unicode (NFC)</span>
+                        <span className="font-sans text-[11px] text-secondary leading-tight block mt-0.5">Canonicalizes encoding and strips null or control chars</span>
+                      </div>
+                    </label>
+
+                    <label className="flex items-start gap-2.5 p-2.5 rounded-[8px] bg-surface border border-border-base/70 hover:border-primary/50 transition-colors cursor-pointer group">
+                      <input type="checkbox" name="rule_text_quality" defaultChecked className="mt-0.5 accent-primary h-4 w-4 rounded cursor-pointer shrink-0" />
+                      <div className="min-w-0">
+                        <span className="font-sans font-medium text-xs text-foreground group-hover:text-primary transition-colors block">Heuristic Quality Filter</span>
+                        <span className="font-sans text-[11px] text-secondary leading-tight block mt-0.5">Drops short fragments, symbol noise, and repetition loops</span>
+                      </div>
+                    </label>
+
+                    <label className="flex items-start gap-2.5 p-2.5 rounded-[8px] bg-surface border border-border-base/70 hover:border-primary/50 transition-colors cursor-pointer group">
+                      <input type="checkbox" name="rule_text_pii" defaultChecked className="mt-0.5 accent-primary h-4 w-4 rounded cursor-pointer shrink-0" />
+                      <div className="min-w-0">
+                        <span className="font-sans font-medium text-xs text-foreground group-hover:text-primary transition-colors block">Scrub PII &amp; Secrets</span>
+                        <span className="font-sans text-[11px] text-secondary leading-tight block mt-0.5">Redacts emails, phones, IPs, JWTs, and API credentials</span>
+                      </div>
+                    </label>
+
+                    <label className="flex items-start gap-2.5 p-2.5 rounded-[8px] bg-surface border border-border-base/70 hover:border-primary/50 transition-colors cursor-pointer group">
+                      <input type="checkbox" name="rule_text_dedup" defaultChecked className="mt-0.5 accent-primary h-4 w-4 rounded cursor-pointer shrink-0" />
+                      <div className="min-w-0">
+                        <span className="font-sans font-medium text-xs text-foreground group-hover:text-primary transition-colors block">Deduplicate Corpus</span>
+                        <span className="font-sans text-[11px] text-secondary leading-tight block mt-0.5">Eliminates duplicate documents within and across chunks</span>
+                      </div>
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                    <div className="p-2.5 rounded-[8px] bg-surface border border-border-base/70">
+                      <label className="micro-label text-secondary text-[10px] block mb-1">Min Word Threshold</label>
+                      <input
+                        type="number"
+                        name="rule_text_min_words"
+                        defaultValue={30}
+                        min={1}
+                        max={500}
+                        className="w-full h-8 bg-surface-container border border-border-base px-2.5 text-xs font-mono text-foreground focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary rounded-[6px]"
+                      />
+                    </div>
+                    <div className="p-2.5 rounded-[8px] bg-surface border border-border-base/70">
+                      <label className="micro-label text-secondary text-[10px] block mb-1">JSONL Text Field (Optional)</label>
+                      <input
+                        type="text"
+                        name="rule_text_field"
+                        placeholder="Auto-detect (text, content, body...)"
+                        className="w-full h-8 bg-surface-container border border-border-base px-2.5 text-xs font-mono text-foreground focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary rounded-[6px] placeholder:text-secondary/50"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Styled File Upload Dropzone */}
               <div>
-                <label className="micro-label text-secondary block mb-1.5">Payload Dataset (.CSV or .ZIP)</label>
+                <label className="micro-label text-secondary block mb-1.5">
+                  {selectedJobType === "text_cleaning"
+                    ? "Payload Corpus (.JSONL, .NDJSON, .TXT, or .ZIP)"
+                    : "Payload Dataset (.CSV or .ZIP)"}
+                </label>
                 <div 
                   onClick={() => fileInputRef.current?.click()}
                   className="border border-dashed border-border-base hover:border-primary/60 bg-surface-container/40 hover:bg-surface-container/70 transition-all rounded-[12px] p-4 text-center cursor-pointer group"
@@ -261,8 +432,19 @@ export default function OrchestratorDashboard() {
                     required 
                     name="file" 
                     type="file" 
-                    accept=".csv,.zip,.txt"
-                    onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
+                    accept=".csv,.jsonl,.ndjson,.txt,.zip"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0] || null;
+                      setSelectedFile(file);
+                      if (file) {
+                        const lower = file.name.toLowerCase();
+                        if (lower.endsWith(".jsonl") || lower.endsWith(".ndjson") || lower.endsWith(".txt")) {
+                          setSelectedJobType("text_cleaning");
+                        } else if (lower.endsWith(".csv")) {
+                          setSelectedJobType("csv_cleaning");
+                        }
+                      }
+                    }}
                     className="hidden" 
                   />
                   {selectedFile ? (
@@ -293,7 +475,7 @@ export default function OrchestratorDashboard() {
                         Click to browse or drag and drop dataset file
                       </span>
                       <span className="font-mono text-[10px] text-secondary">
-                        Supported: .csv, .zip, .txt (up to 2 GB)
+                        Supported: .csv, .jsonl, .ndjson, .txt, .zip (up to 2 GB)
                       </span>
                     </div>
                   )}

@@ -25,6 +25,7 @@ from services.storage import storage
 from services.redis_client import redis_manager
 from core.splitter import TaskSplitter
 from core.csv_splitter import CSVSplitter
+from core.text_splitter import TextSplitter
 from core.aggregator import StateAggregator
 from services.database import db
 
@@ -36,6 +37,8 @@ def _normalize_job_type(raw_type: str) -> str:
     cleaned = str(raw_type).lower().strip()
     if cleaned in ("csv", "csv_cleaning", "tabular", "data_cleaning", "structured"):
         return "csv_cleaning"
+    if cleaned in ("text", "text_cleaning", "jsonl", "ndjson", "unstructured", "corpus", "llm_prep"):
+        return "text_cleaning"
     if cleaned in ("image", "image_processing"):
         return "image"
     if cleaned in ("math", "matrix", "matrix_multiplication"):
@@ -61,7 +64,7 @@ async def _emit_event(job_id: str, source: str, level: str, message: str, worker
 @router.get("/jobs")
 async def list_jobs():
     jobs = []
-    cursor = db.db.jobs.find().sort("_id", -1)
+    cursor = db.db.jobs.find({}, {"preview_samples": 0, "audit_summary.preview_samples": 0}).sort("_id", -1)
     async for document in cursor:
         document["_id"] = str(document["_id"])
         if "progress" not in document:
@@ -105,11 +108,28 @@ async def get_job(job_id: str):
         job["requires_password"] = False
     return job
 
+
+@router.get("/jobs/{job_id}/preview")
+async def get_job_preview(job_id: str):
+    """Return bounded dirty-vs-clean preview samples and drop reasons for a job."""
+    job = await db.db.jobs.find_one({"job_id": job_id})
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    audit_summary = job.get("audit_summary") or {}
+    preview_samples = job.get("preview_samples") or audit_summary.get("preview_samples", [])
+    return {
+        "job_id": job_id,
+        "job_type": job.get("job_type"),
+        "preview_samples": preview_samples,
+        "drop_reasons": audit_summary.get("drop_reasons", {}),
+    }
+
 @router.post("/jobs/submit", response_model=JobSubmitResponse, status_code=202)
 async def submit_job(job_request: JobSubmitRequest):
     job_id = f"job-{random.randint(1000, 9999)}"
     normalized_type = _normalize_job_type(job_request.job_type)
     split_count = job_request.split_count or 10
+    persisted_rules = job_request.rules if job_request.rules is not None else (job_request.parameters or {})
 
     job_doc = {
         "job_id": job_id,
@@ -122,7 +142,8 @@ async def submit_job(job_request: JobSubmitRequest):
         "progress": 0,
         "total_chunks": split_count,
         "completed_chunks": 0,
-        "failed_chunks": 0
+        "failed_chunks": 0,
+        "rules": persisted_rules,
     }
     await db.db.jobs.insert_one(job_doc)
     
@@ -159,16 +180,41 @@ async def upload_and_submit(
     # 1. Resolve partition count (accepts either split_count from UI or max_workers)
     partitions = split_count if split_count is not None else (max_workers if max_workers is not None else 10)
     normalized_type = _normalize_job_type(job_type)
-    if file.filename.lower().endswith(".csv"):
+    fname_lower = (file.filename or "").lower()
+    safe_filename = os.path.basename(file.filename or "upload.dat") or "upload.dat"
+    if fname_lower.endswith(".csv"):
         normalized_type = "csv_cleaning"
+    elif fname_lower.endswith((".jsonl", ".ndjson", ".txt")):
+        normalized_type = "text_cleaning"
+
+    # Validate rules_json upfront before staging artifacts
+    cleaning_rules: Dict[str, Any] = {}
+    if rules_json is not None and rules_json.strip() != "":
+        try:
+            parsed_rules = json.loads(rules_json)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="rules_json must decode to a JSON object",
+            ) from exc
+        if not isinstance(parsed_rules, dict):
+            raise HTTPException(
+                status_code=400,
+                detail="rules_json must decode to a JSON object",
+            )
+        cleaning_rules = parsed_rules
 
     # 2. Generate unique Job ID
     job_id = f"job-{random.randint(1000, 9999)}"
     
     # 3. Stage the raw data in MinIO
     file_bytes = await file.read()
-    object_name = f"{job_id}/{file.filename}"
-    raw_data_url = storage.upload_bytes(file_bytes, object_name, content_type=file.content_type or "text/csv")
+    object_name = f"{job_id}/{safe_filename}"
+    raw_data_url = storage.upload_bytes(
+        file_bytes,
+        object_name,
+        content_type=file.content_type or "application/octet-stream",
+    )
     
     # 4. Save Initial Job State to MongoDB
     job_doc = {
@@ -183,6 +229,7 @@ async def upload_and_submit(
         "total_chunks": partitions,
         "completed_chunks": 0,
         "failed_chunks": 0,
+        "rules": cleaning_rules,
         "created_at": datetime.now(timezone.utc).isoformat()
     }
     if password:
@@ -194,33 +241,36 @@ async def upload_and_submit(
     await _emit_event(job_id, "ORCHESTRATOR", "SYSTEM", f"Job '{job_name}' created [{compute_label}]. Slicing dataset into {partitions} partitions...")
     
     # 5. Partition the Job into Micro-Tasks
-    if normalized_type == "csv_cleaning":
-        import tempfile
+    if normalized_type in ("csv_cleaning", "text_cleaning"):
         temp_dir = os.path.join(tempfile.gettempdir(), "daemon_uploads")
         os.makedirs(temp_dir, exist_ok=True)
-        temp_csv_path = os.path.join(temp_dir, f"{job_id}_{file.filename}")
-        
-        with open(temp_csv_path, "wb") as tf:
-            tf.write(file_bytes)
-            
-        cleaning_rules = {}
-        if rules_json:
-            try:
-                cleaning_rules = json.loads(rules_json)
-            except Exception:
-                pass
-                
-        tasks = CSVSplitter.partition_csv(
-            job_id=job_id,
-            csv_file_path=temp_csv_path,
-            split_count=partitions,
-            rules=cleaning_rules or None
-        )
+        temp_input_path = os.path.join(temp_dir, f"{job_id}_{safe_filename}")
         
         try:
-            os.remove(temp_csv_path)
-        except Exception:
-            pass
+            with open(temp_input_path, "wb") as tf:
+                tf.write(file_bytes)
+
+            if normalized_type == "csv_cleaning":
+                tasks = CSVSplitter.partition_csv(
+                    job_id=job_id,
+                    csv_file_path=temp_input_path,
+                    split_count=partitions,
+                    rules=cleaning_rules or None,
+                )
+            else:
+                tasks = TextSplitter.partition_text(
+                    job_id=job_id,
+                    file_path=temp_input_path,
+                    split_count=partitions,
+                    rules=cleaning_rules or None,
+                    compute_mode=compute_mode,
+                )
+        finally:
+            if os.path.exists(temp_input_path):
+                try:
+                    os.remove(temp_input_path)
+                except Exception:
+                    pass
     else:
         tasks = TaskSplitter.partition_job(
             job_id=job_id, 
@@ -241,7 +291,17 @@ async def upload_and_submit(
         )
     
     # 7. Update Status in DB
-    await db.db.jobs.update_one({"job_id": job_id}, {"$set": {"status": "processing", "total_chunks": len(tasks), "completed_chunks": 0}})
+    await db.db.jobs.update_one(
+        {"job_id": job_id},
+        {
+            "$set": {
+                "status": "processing",
+                "total_chunks": len(tasks),
+                "completed_chunks": 0,
+                "rules": cleaning_rules,
+            }
+        },
+    )
     
     await _emit_event(job_id, "ORCHESTRATOR", "SUCCESS", f"All {len(tasks)} chunks queued. Distributed execution is now PROCESSING.")
     

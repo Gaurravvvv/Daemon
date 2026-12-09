@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useRef, use } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { StyledSelect } from "@/components/styled-select";
 
 interface EventLog {
   timestamp: string;
@@ -10,6 +11,17 @@ interface EventLog {
   level: string;
   message: string;
   worker_id?: string;
+}
+
+interface PreviewSample {
+  doc_id: string;
+  status: "retained" | "dropped";
+  drop_reason?: string | null;
+  dirty_snippet: string;
+  clean_snippet: string;
+  dirty_chars?: number;
+  clean_chars?: number;
+  estimated_tokens?: number;
 }
 
 export default function OrchestratorJobDetails({ params }: { params: Promise<{ id: string }> }) {
@@ -20,6 +32,10 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
   const [logSearch, setLogSearch] = useState("");
   const [levelFilter, setLevelFilter] = useState("ALL");
   const [copiedLogs, setCopiedLogs] = useState(false);
+  const [previewSamples, setPreviewSamples] = useState<PreviewSample[]>([]);
+  const [selectedSampleIdx, setSelectedSampleIdx] = useState<number>(0);
+  const [previewFilter, setPreviewFilter] = useState<"all" | "retained" | "dropped">("all");
+  const hasFetchedPreviewRef = useRef<boolean>(false);
   const lastTimestampRef = useRef<string | null>(null);
   const terminalLogsRef = useRef<HTMLDivElement>(null);
 
@@ -81,6 +97,54 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
     }
   }, [events]);
 
+  // Populate or fetch dirty-vs-clean preview samples for completed unstructured jobs
+  useEffect(() => {
+    hasFetchedPreviewRef.current = false;
+    setPreviewSamples([]);
+    setSelectedSampleIdx(0);
+    setPreviewFilter("all");
+  }, [resolvedParams.id]);
+
+  useEffect(() => {
+    if (!job) return;
+    const inlineSamples = job.audit_summary?.preview_samples;
+    if (Array.isArray(inlineSamples) && inlineSamples.length > 0) {
+      setPreviewSamples(inlineSamples);
+      return;
+    }
+
+    const isUnstructured = Boolean(
+      job.audit_summary?.dataset_type?.toLowerCase().includes("unstructured") ||
+        (job.audit_summary && "documents_retained" in job.audit_summary) ||
+        ["text_cleaning", "text", "jsonl", "ndjson", "unstructured", "corpus", "llm_prep"].includes(
+          (job.job_type || "").toLowerCase()
+        )
+    );
+
+    if (
+      isUnstructured &&
+      job.status === "completed" &&
+      previewSamples.length === 0 &&
+      !hasFetchedPreviewRef.current
+    ) {
+      hasFetchedPreviewRef.current = true;
+      let cancelled = false;
+      fetch(`http://127.0.0.1:8000/api/v1/jobs/${resolvedParams.id}/preview`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (!cancelled && data && Array.isArray(data.preview_samples)) {
+            setPreviewSamples(data.preview_samples);
+          }
+        })
+        .catch(() => {
+          /* ignore transient preview fetch failure */
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [job, resolvedParams.id, previewSamples.length]);
+
   const copyAllLogs = () => {
     const text = events.map(e => `[${new Date(e.timestamp).toISOString()}] [${e.source}] [${e.level}] ${e.message}`).join("\n");
     navigator.clipboard.writeText(text);
@@ -115,6 +179,14 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
       case "tabular":
       case "data_cleaning":
         return "CSV Dataset Cleaning";
+      case "text_cleaning":
+      case "text":
+      case "jsonl":
+      case "ndjson":
+      case "unstructured":
+      case "corpus":
+      case "llm_prep":
+        return "Text / JSONL Cleaning";
       case "math":
       case "matrix":
         return "Matrix Compute";
@@ -126,6 +198,44 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
         return type || "Compute";
     }
   };
+
+  const formatDropReasonLabel = (reason: string) => {
+    switch (reason) {
+      case "empty_or_invalid_json":
+        return "Empty / Invalid JSON";
+      case "below_min_words":
+        return "Below Min Words";
+      case "high_symbol_ratio":
+        return "High Symbol Ratio";
+      case "char_repetition_loop":
+        return "Char Repetition Loop";
+      case "duplicate":
+        return "Duplicate Document";
+      default:
+        return reason.replace(/_/g, " ");
+    }
+  };
+
+  const isTextAudit = Boolean(
+    job?.audit_summary?.dataset_type?.toLowerCase().includes("unstructured") ||
+      (job?.audit_summary && "documents_retained" in job.audit_summary)
+  );
+
+  const dropReasonEntries: [string, number][] = Object.entries(
+    job?.audit_summary?.drop_reasons || {}
+  ).map(([k, v]) => [k, Number(v) || 0]);
+  const totalDropReasonCount = dropReasonEntries.reduce((acc, [, c]) => acc + c, 0);
+
+  const retainedSampleCount = previewSamples.filter((s) => s.status !== "dropped").length;
+  const droppedSampleCount = previewSamples.filter((s) => s.status === "dropped").length;
+  const filteredSamples = previewSamples.filter((s) => {
+    if (previewFilter === "all") return true;
+    if (previewFilter === "dropped") return s.status === "dropped";
+    return s.status !== "dropped";
+  });
+  const safeSampleIdx =
+    filteredSamples.length > 0 ? Math.min(selectedSampleIdx, filteredSamples.length - 1) : 0;
+  const activeSample = filteredSamples[safeSampleIdx] || null;
 
   const filteredEvents = events.filter(e => {
     if (levelFilter !== "ALL" && e.level?.toUpperCase() !== levelFilter) return false;
@@ -249,35 +359,259 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
               </span>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-              <div className="p-3 bg-surface-container rounded-[10px] border border-border-base">
-                <span className="micro-label text-secondary text-[10px] block mb-1">Clean Rows</span>
-                <span className="kpi-numeral text-lg text-primary">{job.audit_summary.total_clean_rows?.toLocaleString()}</span>
-              </div>
-              <div className="p-3 bg-surface-container rounded-[10px] border border-border-base">
-                <span className="micro-label text-secondary text-[10px] block mb-1">Duplicates Purged</span>
-                <span className="kpi-numeral text-lg text-error-crimson">{job.audit_summary.total_duplicates_removed?.toLocaleString()}</span>
-              </div>
-              <div className="p-3 bg-surface-container rounded-[10px] border border-border-base">
-                <span className="micro-label text-secondary text-[10px] block mb-1">Nulls Cleaned</span>
-                <span className="kpi-numeral text-lg text-amber-400">{job.audit_summary.total_null_cells_sanitized?.toLocaleString()}</span>
-              </div>
-              <div className="p-3 bg-surface-container rounded-[10px] border border-border-base">
-                <span className="micro-label text-secondary text-[10px] block mb-1">PII Scrubbed</span>
-                <span className="kpi-numeral text-lg text-success-emerald">{job.audit_summary.total_pii_entities_masked?.toLocaleString()}</span>
+            {isTextAudit ? (
+              <>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  <div className="p-3 bg-surface-container rounded-[10px] border border-border-base">
+                    <span className="micro-label text-secondary text-[10px] block mb-1">Clean Docs</span>
+                    <span className="kpi-numeral text-lg text-primary">
+                      {(job.audit_summary.documents_retained ?? 0).toLocaleString()}
+                    </span>
+                  </div>
+                  <div className="p-3 bg-surface-container rounded-[10px] border border-border-base">
+                    <span className="micro-label text-secondary text-[10px] block mb-1">Low-Quality / Dups</span>
+                    <span className="kpi-numeral text-lg text-error-crimson">
+                      {(
+                        (job.audit_summary.low_quality_docs_dropped || 0) +
+                        (job.audit_summary.total_duplicates_removed || 0)
+                      ).toLocaleString()}
+                    </span>
+                  </div>
+                  <div className="p-3 bg-surface-container rounded-[10px] border border-border-base">
+                    <span className="micro-label text-secondary text-[10px] block mb-1">Est. Tokens</span>
+                    <span className="kpi-numeral text-lg text-amber-400">
+                      {(job.audit_summary.estimated_token_count ?? 0).toLocaleString()}
+                    </span>
+                  </div>
+                  <div className="p-3 bg-surface-container rounded-[10px] border border-border-base">
+                    <span className="micro-label text-secondary text-[10px] block mb-1">PII Scrubbed</span>
+                    <span className="kpi-numeral text-lg text-success-emerald">
+                      {(job.audit_summary.total_pii_entities_masked ?? 0).toLocaleString()}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-secondary pt-1 border-t border-border-base/50">
+                  <span className="flex items-center gap-1.5">
+                    <span className="material-symbols-outlined text-[14px]">speed</span>
+                    Throughput: {(job.audit_summary.aggregate_cluster_throughput_docs_per_sec ?? 0).toLocaleString()} docs/s
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="material-symbols-outlined text-[14px]">cleaning_services</span>
+                    {(job.audit_summary.total_characters_removed ?? 0).toLocaleString()} chars stripped
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="material-symbols-outlined text-[14px]">timer</span>
+                    Time: {job.audit_summary.total_cleaning_time_seconds}s
+                  </span>
+                </div>
+
+                {dropReasonEntries.length > 0 && (
+                  <div className="pt-2.5 border-t border-border-base/50 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="micro-label text-secondary text-[10px] font-bold">
+                        Dropped Noise Categories Distribution
+                      </span>
+                      <span className="font-mono text-[10px] text-secondary">
+                        {totalDropReasonCount.toLocaleString()} total dropped
+                      </span>
+                    </div>
+                    <div className="space-y-2">
+                      {dropReasonEntries.map(([reason, count]) => {
+                        const pct =
+                          totalDropReasonCount > 0
+                            ? Math.min(100, Math.round((count / totalDropReasonCount) * 100))
+                            : 0;
+                        return (
+                          <div key={reason} className="space-y-1">
+                            <div className="flex items-center justify-between font-mono text-[11px]">
+                              <span className="text-foreground/90">{formatDropReasonLabel(reason)}</span>
+                              <span className="text-secondary">
+                                {count.toLocaleString()} ({pct}%)
+                              </span>
+                            </div>
+                            <div className="w-full bg-surface-container h-2 rounded-full overflow-hidden border border-border-base/50">
+                              <div
+                                className="h-full bg-error-crimson/80 rounded-full transition-all duration-300"
+                                style={{ width: `${pct}%` }}
+                              ></div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  <div className="p-3 bg-surface-container rounded-[10px] border border-border-base">
+                    <span className="micro-label text-secondary text-[10px] block mb-1">Clean Rows</span>
+                    <span className="kpi-numeral text-lg text-primary">{job.audit_summary.total_clean_rows?.toLocaleString()}</span>
+                  </div>
+                  <div className="p-3 bg-surface-container rounded-[10px] border border-border-base">
+                    <span className="micro-label text-secondary text-[10px] block mb-1">Duplicates Purged</span>
+                    <span className="kpi-numeral text-lg text-error-crimson">{job.audit_summary.total_duplicates_removed?.toLocaleString()}</span>
+                  </div>
+                  <div className="p-3 bg-surface-container rounded-[10px] border border-border-base">
+                    <span className="micro-label text-secondary text-[10px] block mb-1">Nulls Cleaned</span>
+                    <span className="kpi-numeral text-lg text-amber-400">{job.audit_summary.total_null_cells_sanitized?.toLocaleString()}</span>
+                  </div>
+                  <div className="p-3 bg-surface-container rounded-[10px] border border-border-base">
+                    <span className="micro-label text-secondary text-[10px] block mb-1">PII Scrubbed</span>
+                    <span className="kpi-numeral text-lg text-success-emerald">{job.audit_summary.total_pii_entities_masked?.toLocaleString()}</span>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between text-xs font-mono text-secondary pt-1 border-t border-border-base/50">
+                  <span className="flex items-center gap-1.5">
+                    <span className="material-symbols-outlined text-[14px]">speed</span>
+                    Throughput: {job.audit_summary.aggregate_cluster_throughput_rows_per_sec?.toLocaleString()} rows/s
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="material-symbols-outlined text-[14px]">timer</span>
+                    Time: {job.audit_summary.total_cleaning_time_seconds}s
+                  </span>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* Dirty vs Clean Document Preview (Unstructured Corpus Audit) */}
+        {isTextAudit && previewSamples.length > 0 && (
+          <div className="bg-surface border border-border-base rounded-[16px] shadow-sm p-4 sm:p-5 space-y-3.5 shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-base pb-3">
+              <span className="micro-label font-bold text-primary flex items-center gap-2">
+                <span className="material-symbols-outlined text-[18px]">compare_arrows</span>
+                Dirty vs Clean Document Preview
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPreviewFilter("all");
+                    setSelectedSampleIdx(0);
+                  }}
+                  className={`px-2 py-0.5 text-[10px] font-mono rounded-[6px] border transition-colors ${
+                    previewFilter === "all"
+                      ? "bg-primary text-on-primary font-bold border-primary"
+                      : "bg-surface-container text-secondary hover:text-foreground border-border-base"
+                  }`}
+                >
+                  All ({previewSamples.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPreviewFilter("retained");
+                    setSelectedSampleIdx(0);
+                  }}
+                  className={`px-2 py-0.5 text-[10px] font-mono rounded-[6px] border transition-colors ${
+                    previewFilter === "retained"
+                      ? "bg-primary text-on-primary font-bold border-primary"
+                      : "bg-surface-container text-secondary hover:text-foreground border-border-base"
+                  }`}
+                >
+                  Retained ({retainedSampleCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPreviewFilter("dropped");
+                    setSelectedSampleIdx(0);
+                  }}
+                  className={`px-2 py-0.5 text-[10px] font-mono rounded-[6px] border transition-colors ${
+                    previewFilter === "dropped"
+                      ? "bg-primary text-on-primary font-bold border-primary"
+                      : "bg-surface-container text-secondary hover:text-foreground border-border-base"
+                  }`}
+                >
+                  Dropped ({droppedSampleCount})
+                </button>
               </div>
             </div>
 
-            <div className="flex items-center justify-between text-xs font-mono text-secondary pt-1 border-t border-border-base/50">
-              <span className="flex items-center gap-1.5">
-                <span className="material-symbols-outlined text-[14px]">speed</span>
-                Throughput: {job.audit_summary.aggregate_cluster_throughput_rows_per_sec?.toLocaleString()} rows/s
-              </span>
-              <span className="flex items-center gap-1.5">
-                <span className="material-symbols-outlined text-[14px]">timer</span>
-                Time: {job.audit_summary.total_cleaning_time_seconds}s
-              </span>
-            </div>
+            {filteredSamples.length === 0 ? (
+              <div className="py-6 text-center text-xs font-mono text-secondary bg-bg-subtle border border-border-base rounded-[10px]">
+                No preview samples match the selected filter.
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {filteredSamples.map((sample, idx) => {
+                    const isSelected = idx === safeSampleIdx;
+                    return (
+                      <button
+                        key={`${sample.doc_id}-${idx}`}
+                        type="button"
+                        onClick={() => setSelectedSampleIdx(idx)}
+                        className={`px-2.5 py-1 text-[10px] font-mono rounded-[6px] border transition-colors inline-flex items-center gap-1.5 ${
+                          isSelected
+                            ? "bg-primary/15 text-primary border-primary font-bold"
+                            : "bg-surface-container text-secondary hover:text-foreground border-border-base"
+                        }`}
+                      >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            sample.status === "dropped" ? "bg-error-crimson" : "bg-success-emerald"
+                          }`}
+                        ></span>
+                        Doc #{idx + 1}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {activeSample && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="ide-chip text-[10px] text-error-crimson border-error-crimson/30">
+                          Dirty Input
+                        </span>
+                        <span className="font-mono text-[10px] text-secondary">
+                          {(activeSample.dirty_chars ?? activeSample.dirty_snippet.length).toLocaleString()} chars
+                        </span>
+                      </div>
+                      <div className="bg-bg-subtle border border-border-base rounded-[10px] p-3 custom-scrollbar max-h-56 overflow-y-auto">
+                        <pre className="whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-foreground/90">
+                          {activeSample.dirty_snippet}
+                        </pre>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex items-center justify-between gap-2">
+                        {activeSample.status === "dropped" ? (
+                          <span className="ide-chip text-[10px] text-error-crimson border-error-crimson/30">
+                            Dropped: {activeSample.drop_reason || "filtered"}
+                          </span>
+                        ) : (
+                          <span className="ide-chip text-[10px] text-success-emerald border-success-emerald/30">
+                            Clean Output
+                          </span>
+                        )}
+                        <span className="font-mono text-[10px] text-secondary">
+                          {activeSample.status === "dropped"
+                            ? "0 tokens"
+                            : `${(activeSample.clean_chars ?? activeSample.clean_snippet.length).toLocaleString()} chars`}
+                        </span>
+                      </div>
+                      <div className="bg-bg-subtle border border-border-base rounded-[10px] p-3 custom-scrollbar max-h-56 overflow-y-auto">
+                        <pre className="whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-foreground/90">
+                          {activeSample.status === "dropped"
+                            ? activeSample.clean_snippet ||
+                              `Document dropped by quality filter (${activeSample.drop_reason || "filtered"}).`
+                            : activeSample.clean_snippet}
+                        </pre>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
           </div>
         )}
 
@@ -329,17 +663,19 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
           {/* Terminal Actions */}
           <div className="flex items-center gap-2 ml-auto">
             {/* Level Filter */}
-            <select
+            <StyledSelect
+              size="compact"
+              alignMenu="right"
               value={levelFilter}
-              onChange={(e) => setLevelFilter(e.target.value)}
-              className="h-7 bg-surface border border-border-base text-[10px] font-mono text-secondary rounded-[6px] px-2 focus:outline-none focus:border-primary cursor-pointer"
-            >
-              <option value="ALL">All Levels</option>
-              <option value="INFO">Info</option>
-              <option value="SUCCESS">Success</option>
-              <option value="WARNING">Warning</option>
-              <option value="ERROR">Error</option>
-            </select>
+              onChange={(val) => setLevelFilter(val)}
+              options={[
+                { value: "ALL", label: "All Levels" },
+                { value: "INFO", label: "Info" },
+                { value: "SUCCESS", label: "Success" },
+                { value: "WARNING", label: "Warning" },
+                { value: "ERROR", label: "Error" },
+              ]}
+            />
 
             {/* Copy Logs */}
             <button

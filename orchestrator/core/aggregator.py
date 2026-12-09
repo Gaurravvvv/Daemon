@@ -12,6 +12,20 @@ from services.redis_client import redis_manager
 
 logger = logging.getLogger(__name__)
 
+TEXT_FIELD_CANDIDATES = ("text", "content", "body", "document", "raw_text", "passage")
+
+
+def _extract_doc_text(record: dict, preferred_field: str = None) -> str:
+    """Resolve the active text value from a cleaned JSONL document record."""
+    if preferred_field and preferred_field in record:
+        val = record[preferred_field]
+        return val if isinstance(val, str) else (str(val) if val is not None else "")
+    for key in TEXT_FIELD_CANDIDATES:
+        if key in record:
+            val = record[key]
+            return val if isinstance(val, str) else (str(val) if val is not None else "")
+    return ""
+
 class StateAggregator:
     @staticmethod
     async def stitch_results(job_id: str):
@@ -126,6 +140,147 @@ class StateAggregator:
                     summary_metadata["clean_rows"] = total_clean_rows
                     summary_metadata["duplicates_removed"] = total_dups
 
+                # 0b. Unstructured Text / JSONL Cleaning Workloads: Reassemble corpus & cross-chunk dedup
+                elif job_type in ("text", "text_cleaning", "jsonl", "ndjson", "unstructured", "corpus", "llm_prep"):
+                    text_chunks = []
+                    audit_payloads = []
+
+                    for f in files:
+                        fname = f["filename"]
+                        if fname == f"{job_id}_master_results.zip":
+                            continue
+                        file_bytes = storage.download_file(f["key"])
+                        if fname.startswith("cleaned_chunk_") and fname.endswith(".jsonl"):
+                            idx_str = fname.replace("cleaned_chunk_", "").replace(".jsonl", "")
+                            try:
+                                chunk_idx = int(idx_str)
+                            except ValueError:
+                                chunk_idx = 0
+                            text_chunks.append((chunk_idx, file_bytes.decode("utf-8", errors="replace")))
+                        elif fname.startswith("audit_chunk_") and fname.endswith(".json"):
+                            try:
+                                audit_payloads.append(json.loads(file_bytes.decode("utf-8", errors="replace")))
+                            except Exception:
+                                pass
+
+                        zf.writestr(f"slices/{fname}", file_bytes)
+
+                    text_chunks.sort(key=lambda x: x[0])
+                    job_rules = job.get("rules") or {}
+                    dedup_enabled = bool(job_rules.get("deduplicate", True))
+                    preferred_field = job_rules.get("text_field")
+
+                    master_jsonl_buffer = io.StringIO()
+                    global_seen_hashes = set()
+                    cross_chunk_dups = 0
+                    total_retained_docs = 0
+                    total_retained_chars = 0
+                    total_estimated_tokens = 0
+
+                    for _, jsonl_text in text_chunks:
+                        for raw_line in jsonl_text.splitlines():
+                            stripped = raw_line.strip()
+                            if not stripped:
+                                continue
+                            try:
+                                record = json.loads(stripped)
+                            except Exception:
+                                continue
+                            if not isinstance(record, dict):
+                                continue
+
+                            doc_text = _extract_doc_text(record, preferred_field)
+                            if dedup_enabled:
+                                norm_for_hash = " ".join(doc_text.lower().split())
+                                doc_hash = hashlib.sha256(norm_for_hash.encode("utf-8")).hexdigest()
+                                if doc_hash in global_seen_hashes:
+                                    cross_chunk_dups += 1
+                                    continue
+                                global_seen_hashes.add(doc_hash)
+
+                            master_jsonl_buffer.write(stripped + "\n")
+                            doc_chars = len(doc_text)
+                            total_retained_docs += 1
+                            total_retained_chars += doc_chars
+                            total_estimated_tokens += max(1, round(doc_chars / 4))
+
+                    zf.writestr(
+                        f"cleaned_corpus_{job_id}.jsonl",
+                        master_jsonl_buffer.getvalue().encode("utf-8"),
+                    )
+
+                    audit_payloads.sort(key=lambda a: a.get("chunk_index", 0))
+                    total_input_docs = sum(a.get("input_documents", 0) for a in audit_payloads)
+                    worker_dups = sum(a.get("duplicates_removed", 0) for a in audit_payloads)
+                    total_dups = worker_dups + cross_chunk_dups
+                    total_low_quality = sum(a.get("low_quality_dropped", 0) for a in audit_payloads)
+                    total_html_cleaned = sum(a.get("html_tags_stripped", 0) for a in audit_payloads)
+                    total_boilerplate_removed = sum(a.get("boilerplate_lines_removed", 0) for a in audit_payloads)
+                    total_pii = sum(a.get("pii_masked", 0) for a in audit_payloads)
+                    total_input_chars = sum(a.get("input_characters", 0) for a in audit_payloads)
+                    total_compute_time = round(sum(a.get("duration_seconds", 0.0) for a in audit_payloads), 3)
+                    avg_throughput = int(total_input_docs / max(total_compute_time, 0.001)) if total_compute_time > 0 else 0
+                    retention_rate = round((total_retained_docs / max(total_input_docs, 1)) * 100, 2)
+
+                    merged_drop_reasons = {
+                        "empty_or_invalid_json": 0,
+                        "below_min_words": 0,
+                        "high_symbol_ratio": 0,
+                        "char_repetition_loop": 0,
+                        "duplicate": 0,
+                    }
+                    for a in audit_payloads:
+                        for reason, count in (a.get("drop_reasons") or {}).items():
+                            merged_drop_reasons[reason] = merged_drop_reasons.get(reason, 0) + int(count or 0)
+                    merged_drop_reasons["duplicate"] = merged_drop_reasons.get("duplicate", 0) + cross_chunk_dups
+
+                    retained_pool = []
+                    dropped_pool = []
+                    for a in audit_payloads:
+                        for sample in (a.get("preview_samples") or []):
+                            if sample.get("status") == "dropped":
+                                dropped_pool.append(sample)
+                            else:
+                                retained_pool.append(sample)
+
+                    merged_preview_samples = []
+                    r_idx, d_idx = 0, 0
+                    while len(merged_preview_samples) < 10 and (
+                        r_idx < len(retained_pool) or d_idx < len(dropped_pool)
+                    ):
+                        if r_idx < len(retained_pool):
+                            merged_preview_samples.append(retained_pool[r_idx])
+                            r_idx += 1
+                        if len(merged_preview_samples) < 10 and d_idx < len(dropped_pool):
+                            merged_preview_samples.append(dropped_pool[d_idx])
+                            d_idx += 1
+
+                    cleaning_summary = {
+                        "job_id": job_id,
+                        "job_name": job.get("job_name", ""),
+                        "dataset_type": "Unstructured (Text/JSONL)",
+                        "total_documents_ingested": total_input_docs,
+                        "documents_retained": total_retained_docs,
+                        "retention_rate_pct": retention_rate,
+                        "low_quality_docs_dropped": total_low_quality,
+                        "total_duplicates_removed": total_dups,
+                        "drop_reasons": merged_drop_reasons,
+                        "html_tags_stripped": total_html_cleaned,
+                        "boilerplate_lines_removed": total_boilerplate_removed,
+                        "total_pii_entities_masked": total_pii,
+                        "total_input_characters": total_input_chars,
+                        "total_retained_characters": total_retained_chars,
+                        "total_characters_removed": max(0, total_input_chars - total_retained_chars),
+                        "estimated_token_count": total_estimated_tokens,
+                        "total_cleaning_time_seconds": total_compute_time,
+                        "aggregate_cluster_throughput_docs_per_sec": avg_throughput,
+                        "preview_samples": merged_preview_samples[:10],
+                    }
+                    zf.writestr("cleaning_audit_summary.json", json.dumps(cleaning_summary, indent=2).encode("utf-8"))
+                    summary_metadata["cleaning_summary"] = cleaning_summary
+                    summary_metadata["documents_retained"] = total_retained_docs
+                    summary_metadata["duplicates_removed"] = total_dups
+
                 # 1. Math / Matrix Workloads: Stitch sub-blocks into full composite matrix
                 elif job_type in ("math", "matrix", "matrix_multiplication"):
                     slices = []
@@ -221,6 +376,8 @@ class StateAggregator:
             }
             if "cleaning_summary" in summary_metadata:
                 update_doc["audit_summary"] = summary_metadata["cleaning_summary"]
+                if "preview_samples" in summary_metadata["cleaning_summary"]:
+                    update_doc["preview_samples"] = summary_metadata["cleaning_summary"]["preview_samples"]
 
             await db.db.jobs.update_one(
                 {"job_id": job_id},
@@ -230,7 +387,18 @@ class StateAggregator:
             # Emit success event to timeline
             if "cleaning_summary" in summary_metadata:
                 audit = summary_metadata["cleaning_summary"]
-                msg = f"Dataset cleaning complete! {audit['total_clean_rows']} clean rows produced ({audit['total_duplicates_removed']} duplicates dropped, {audit['total_pii_entities_masked']} PII scrubbed, {audit['total_null_cells_sanitized']} nulls sanitized). Deliverable ready for download."
+                if audit.get("dataset_type") == "Unstructured (Text/JSONL)" or "documents_retained" in audit:
+                    msg = (
+                        f"Unstructured (Text/JSONL) Corpus Cleaning finished! "
+                        f"{audit['documents_retained']} clean docs produced "
+                        f"({audit['low_quality_docs_dropped']} low-quality, "
+                        f"{audit['total_duplicates_removed']} duplicates, "
+                        f"{audit['total_pii_entities_masked']} PII scrubbed, "
+                        f"~{audit['estimated_token_count']} tokens). "
+                        f"Deliverable ready for download."
+                    )
+                else:
+                    msg = f"Dataset cleaning complete! {audit['total_clean_rows']} clean rows produced ({audit['total_duplicates_removed']} duplicates dropped, {audit['total_pii_entities_masked']} PII scrubbed, {audit['total_null_cells_sanitized']} nulls sanitized). Deliverable ready for download."
             else:
                 msg = f"Artifacts successfully stitched into master archive ({len(files)} files, {len(master_zip_bytes)//1024} KB). Ready for download."
 

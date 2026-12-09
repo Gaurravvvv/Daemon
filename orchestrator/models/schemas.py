@@ -3,12 +3,13 @@ from typing import Dict, Any, Optional, List
 
 class JobSubmitRequest(BaseModel):
     job_name: str = Field(..., description="Name of the job")
-    job_type: str = Field(..., description="Type of job (e.g., image, math, crypto)")
+    job_type: str = Field(..., description="Type of job (e.g., csv_cleaning, text_cleaning, image, math, crypto)")
     pool_id: str = Field(..., description="Target pool (e.g., public_pool, user_1_pool)")
     raw_data_url: str = Field(..., description="MinIO URL to raw dataset")
     compute_mode: str = Field(default="any", description="Compute preference: gpu_only, cpu_only, any")
     split_count: Optional[int] = Field(default=10, description="Number of task partitions")
     parameters: Optional[Dict[str, Any]] = Field(default={}, description="Job specific params")
+    rules: Optional[Dict[str, Any]] = Field(default=None, description="Optional cleaning rules for csv_cleaning / text_cleaning")
 
 class JobSubmitResponse(BaseModel):
     job_id: str

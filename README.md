@@ -29,10 +29,10 @@
 7. [Supported Workload Types (Polymorphic Engine)](#-supported-workload-types-polymorphic-engine)
 8. [Quick Start (1-Click Run)](#-quick-start-1-click-run)
 9. [Manual Step-by-Step Installation](#-manual-step-by-step-installation)
-10. [Volunteer Worker Onboarding (Docker & Local)](#-volunteer-worker-onboarding-docker--local)
-11. [Generating Test Datasets & Payloads](#-generating-test-datasets--payloads)
+10. [Volunteer Worker Onboarding (Local & Docker)](#volunteer-worker-onboarding-local--docker)
+11. [Generating Test Datasets & Running Automated Tests](#generating-test-datasets--running-automated-tests)
 12. [API Reference & Message Contracts](#-api-reference--message-contracts)
-13. [Repository File Structure](#-repository-file-structure)
+13. [Repository File Structure](#repository-file-structure)
 14. [Academic Research Context](#-academic-research-context)
 
 ---
@@ -136,28 +136,28 @@ flowchart TD
 
 ### 1. Master Orchestrator (`/orchestrator`)
 The brain of the system, implemented in **FastAPI** (Python 3.10+):
-- **Task Partitioning (`core/splitter.py`):** Decomposes monolithic tasks into $N$ atomic micro-tasks with assigned chunk indices, MinIO storage pointers, and hardware constraints (`compute_mode`: `any`, `gpu_only`, or `cpu_only`).
-- **State Aggregator (`core/aggregator.py`):** Monitors completed task queues, verifies output checksums, and coordinates final artifact assembly.
-- **Event Logging Engine (`api/routes.py`):** Captures granular execution events from both orchestrator and worker nodes, exposing endpoints for real-time dashboard terminal streaming.
-- **REST Endpoints:** Handles job uploads, cancellations, worker registrations, password-protected job verification, and result streaming.
+- **Task Partitioning (`core/splitter.py`, `core/csv_splitter.py`, `core/text_splitter.py`):** Decomposes monolithic jobs into $N$ atomic micro-tasks with assigned chunk indices, MinIO storage pointers, rule configs (`rules_json`), and hardware constraints (`compute_mode`: `any`, `gpu_only`, or `cpu_only`). Supports general ZIPs, line-preserving structured CSV slices, and document-aware JSONL/TXT/ZIP corpus slices.
+- **State Aggregator (`core/aggregator.py`):** Monitors completed chunks, performs secondary global cross-chunk deduplication (MD5 for CSV rows; SHA-256 for normalized text documents), compiles structured/unstructured audit summaries and bounded preview diffs, and packages final deliverables (`{job_id}_master_results.zip`).
+- **Event Logging Engine (`api/routes.py`):** Captures granular execution events from both orchestrator and worker nodes, exposing endpoints for real-time dashboard terminal streaming and side-by-side preview inspection (`/api/v1/jobs/{job_id}/preview`).
+- **REST Endpoints:** Handles job uploads, cancellations, worker registrations/heartbeats, password-protected job verification, preview sampling, and result streaming.
 
 ### 2. Worker Daemon (`/worker`)
 The execution engine that runs headlessly on volunteer machines:
 - **Hardware Probing (`main.py`):** At startup, runs an active CUDA smoke-test (allocating and computing on device tensors). Detects GPU model, VRAM capacity, and driver version.
-- **Task Consumer (`consumer.py`):** Listens to dedicated RabbitMQ queues (`prefetch_count=1`), verifies compute eligibility, and reports live progress back to the master.
+- **Task Consumer (`consumer.py`):** Listens to dedicated RabbitMQ queues (`prefetch_count=1`), verifies compute eligibility, runs polymorphic strategies (`csv_cleaning`, `text_cleaning`, `image`, `math`, `crypto`), and reports live progress back to the master.
 - **Dynamic Demotion:** If a GPU kernel fails or encounters an unexpected CUDA exception, the node dynamically demotes itself to CPU mode to prevent claiming subsequent `gpu_only` tasks.
 
 ### 3. Object Storage & Message Broker
-- **MinIO S3:** Self-hosted high-throughput object storage mapped to local disk storage (`D:\Daemon_Minio_Data`). Eliminates cloud storage fees.
+- **MinIO S3:** Self-hosted high-throughput object storage backed by a persistent Docker volume (`minio_data`). Eliminates cloud storage fees.
 - **RabbitMQ:** Enterprise AMQP message broker with persistent queues and guaranteed delivery.
 - **Redis:** Sub-millisecond in-memory cache for sliding-window worker heartbeat leases.
-- **MongoDB:** Flexible document store persisting polymorphic job schemas, execution timelines, and worker metadata.
+- **MongoDB:** Flexible document store persisting polymorphic job schemas, rule configs, execution timelines, audit summaries, and worker metadata.
 
 ### 4. Real-Time Command Dashboard (`/dashboard`)
-A **Next.js 15+ (App Router)** and **Tailwind CSS** control center:
+A **Next.js 16 (App Router)** and **Tailwind CSS** control center:
 - **Role Gateway (`/role-select`):** Switch between Grid Admin (Orchestrator) and Volunteer Worker modes.
-- **Orchestrator Control Center (`/orchestrator`):** Submit jobs, view aggregate cluster compute power, monitor active jobs, halt jobs, and download final results.
-- **Live Terminal Feed (`/orchestrator/job/[id]`):** Streaming event terminal displaying chunk pickup, execution durations, hardware tags (`[GPU: RTX 3060]`), and progress percentages.
+- **Orchestrator Control Center (`/orchestrator`):** Submit jobs via styled controls (`StyledSelect`) with CSV and LLM/Text rule toggles, view aggregate cluster compute power, monitor active jobs, halt jobs, and download final results.
+- **Live Terminal Feed & Audit Inspector (`/orchestrator/job/[id]`):** Viewport-locked split view pairing job-type-aware audit KPIs, noise drop-reason histograms, and XSS-safe side-by-side **Dirty vs Clean** document previews with a fixed-height streaming event terminal.
 - **Worker View (`/worker`):** Node hardware status, assigned pool, active tasks, and copy-paste onboarding snippets.
 
 ---
@@ -171,14 +171,14 @@ A **Next.js 15+ (App Router)** and **Tailwind CSS** control center:
 [8. Download ZIP] ◄── [7. 100% Complete] ◄── [6. Progress Ack] ◄── [5. Worker Compute]
 ```
 
-1. **Job Submission:** The Admin selects job type (Image / Math / Crypto), uploads `payload.zip`, selects target pool (`public_pool`), and sets compute mode.
-2. **Staging:** Orchestrator streams `payload.zip` directly to MinIO and writes a `processing` document into MongoDB.
-3. **Partitioning:** `TaskSplitter` breaks the job into $N$ micro-task manifests carrying metadata and MinIO URLs.
+1. **Job Submission:** The Admin selects job type (Structured CSV / Unstructured Text / Image / Math / Crypto), uploads the payload (`.csv`, `.jsonl`, `.ndjson`, `.txt`, or `.zip`), selects target pool (`public_pool`), configures cleaning rules, and sets compute mode.
+2. **Staging:** Orchestrator streams the raw payload to MinIO and writes a `partitioning` / `processing` document (with `rules`) into MongoDB.
+3. **Partitioning:** `CSVSplitter`, `TextSplitter`, or `TaskSplitter` breaks the job into $N$ self-contained slices staged in MinIO (`{job_id}/chunks/`) and emits micro-task manifests.
 4. **Active Push:** Manifests are published to RabbitMQ.
-5. **Worker Execution:** Available workers claim tasks, download their specific chunk slice from MinIO, execute through the appropriate strategy on GPU or CPU, and upload result artifacts (`edges_...`, `enhanced_...`, or JSON results) back to MinIO.
+5. **Worker Execution:** Available workers claim tasks, download their specific chunk slice from MinIO, execute through the matching strategy, and upload result + audit artifacts back to MinIO.
 6. **Progress Acknowledgment:** The worker calls `/api/v1/jobs/{job_id}/task_complete`, incrementing the database counter and emitting real-time event logs.
-7. **Job Completion:** Once progress hits 100%, the job is marked `completed`.
-8. **Result Download:** The UI transforms the progress indicator into a green **"Download Results ZIP"** button, streaming all combined results to the client.
+7. **Master Stitching & Completion:** Once all chunks finish, `StateAggregator` deduplicates across chunk boundaries, builds `cleaning_audit_summary.json` + final deliverable (`cleaned_master_*.csv`, `cleaned_corpus_*.jsonl`, or workload outputs), packages `{job_id}_master_results.zip`, and marks the job `completed`.
+8. **Inspection & Download:** View audit KPIs, drop-reason breakdowns, and side-by-side **Dirty vs Clean** previews in `/orchestrator/job/[id]`, then click **Download ZIP** to stream the deliverable.
 
 ---
 
@@ -217,7 +217,8 @@ DaeMon natively supports heterogeneous clusters containing mixed GPU and CPU har
 
 | Workload Type | Strategy File | Description & Math Operation | Primary Device |
 | :--- | :--- | :--- | :--- |
-| **Structured CSV Cleaning** | `worker/strategies/csv_cleaning.py` | Schema-agnostic tabular data cleaning: streaming row deduplication, sentinel null sanitation, PII regex masking (emails, phones, cards), ISO-8601 date normalization, and master deliverable stitching. | **NVIDIA CUDA (CuPy)** / CPU (NumPy) |
+| **Structured CSV Cleaning** | `worker/strategies/csv_cleaning.py` | Schema-agnostic tabular data cleaning: streaming row deduplication, sentinel null sanitation, PII regex masking (emails, phones, cards), ISO-8601 date normalization, and master CSV stitching. | **NVIDIA CUDA (CuPy)** / CPU (NumPy) |
+| **Unstructured Text / JSONL Cleaning** | `worker/strategies/text_cleaning.py` | 6-stage zero-dependency stdlib LLM/RAG corpus sanitizer: HTML/script stripping, boilerplate removal, Unicode NFC normalization, heuristic quality filtering, secret/PII scrubbing (JWT, API keys, emails, phones, IPs), cross-chunk SHA-256 deduplication, and `cleaned_corpus_{job_id}.jsonl` assembly. | **CPU (Python Stdlib)** |
 | **Image Processing** | `worker/strategies/image_processing.py` | 2D Spatial Sobel Convolution ($G = \sqrt{G_x^2 + G_y^2}$) with 1-pixel boundary overlap padding + Contrast Enhancement. | **NVIDIA CUDA (CuPy)** / CPU (NumPy) |
 | **Matrix Multiplication** | `worker/strategies/matrix_strategy.py` | Distributed block matrix multiplication sub-block dot products ($C_{ij} = \sum A_{im} \cdot B_{mj}$) and Monte Carlo numerical simulations. | **CPU (NumPy / BLAS)** / CUDA |
 | **Cryptographic Search** | `worker/strategies/crypto_strategy.py` | Parallel SHA-256 pre-image discovery and proof-of-work nonce search over partitioned keyspace sub-intervals with early-termination abort signals. | **CPU / GPU** |
@@ -317,22 +318,35 @@ cd worker
 python main.py
 ```
 
-### Option B: Containerized via Docker (Universal Run)
-The updated `daemon-worker` image contains all execution strategies and can be launched from any terminal:
-
-#### With NVIDIA GPU Acceleration (CUDA):
+### Option B: Containerized via Docker (Local or Cross-Network Worker)
+Rebuild the `daemon-worker` image whenever worker strategies change:
 ```bash
-docker run --rm -it --gpus all --add-host=host.docker.internal:host-gateway -e POOL_ID="public_pool" daemon-worker
+docker build -t daemon-worker ./worker
 ```
 
-#### In CPU-Only Mode:
+#### Local Machine (Master & Worker on Same Host)
 ```bash
+# With NVIDIA GPU Acceleration (CUDA):
+docker run --rm -it --gpus all --add-host=host.docker.internal:host-gateway -e POOL_ID="public_pool" daemon-worker
+
+# In CPU-Only Mode:
 docker run --rm -it --add-host=host.docker.internal:host-gateway -e POOL_ID="public_pool" -e FORCE_CPU=1 daemon-worker
+```
+
+#### Remote Machine (Different PC or Different Network via LAN / Tailscale / ZeroTier)
+Workers connect to three TCP ports on the Master PC: `8000` (FastAPI), `5672` (RabbitMQ AMQP), and `9090` (MinIO S3). Allow inbound TCP on `8000,5672,9090` in Windows Firewall on the Master PC, connect both machines via LAN or Tailscale/ZeroTier (`<MASTER_IP>`), and run **only the worker** on teammate machines (do not run `start_grid.bat` or `docker-compose up` on remote workers):
+
+```powershell
+# CPU-only laptop (Windows PowerShell / Linux / macOS):
+docker run --rm -it -e ORCHESTRATOR_URL="http://<MASTER_IP>:8000" -e RABBITMQ_URL="amqp://guest:guest@<MASTER_IP>:5672/" -e MINIO_URL="http://<MASTER_IP>:9090" -e POOL_ID="public_pool" -e FORCE_CPU=1 daemon-worker
+
+# NVIDIA GPU machine:
+docker run --rm -it --gpus all -e ORCHESTRATOR_URL="http://<MASTER_IP>:8000" -e RABBITMQ_URL="amqp://guest:guest@<MASTER_IP>:5672/" -e MINIO_URL="http://<MASTER_IP>:9090" -e POOL_ID="public_pool" daemon-worker
 ```
 
 ---
 
-## Generating Test Datasets & Payloads
+## Generating Test Datasets & Running Automated Tests
 
 Pre-built dataset generator scripts are located in the repository root:
 
@@ -340,23 +354,29 @@ Pre-built dataset generator scripts are located in the repository root:
 # 1. Generate realistic 50MB dirty CSV benchmark with 150,000 duplicates, PII, and sentinel nulls:
 python generate_dirty_csv.py
 
-# 2. Generate 10 sample images and package into payload.zip:
+# 2. Generate noisy unstructured JSONL or TXT corpus (HTML noise, boilerplate, secrets, quality failures, duplicates):
+python generate_dirty_text.py --docs 1000 --output datasets/sample_dirty_text.jsonl --format jsonl
+python generate_dirty_text.py --docs 200 --output datasets/sample_dirty_text.txt --format txt
+
+# 3. Generate legacy workload payloads (images / matrix blocks / crypto nonces):
 python generate_test_images.py
-
-# 3. Generate 10 numerical matrix partitions into math_payload.zip:
 python generate_math_payload.py
-
-# 4. Generate 10 SHA-256 keyspace slices into crypto_payload.zip:
 python generate_crypto_payload.py
+```
+
+Run the automated backend/worker/route test suites and dashboard build checks:
+```powershell
+python -m pytest tests/ -v
+cd dashboard; npx tsc --noEmit; npm run build
 ```
 
 ### Testing a Job via the Dashboard:
 1. Navigate to `http://localhost:5555/orchestrator`.
 2. Click **"Deploy New Job"**.
-3. Choose **Workload Strategy** (e.g. `Structured CSV Dataset Cleaning`), select **Compute Mode** (`Hybrid`, `GPU Accelerated`, or `CPU Only`), and set **Pool ID** (`public_pool`).
-4. Select your dataset file (or drag and drop `sample_dirty_50mb.csv`).
-5. Choose cleaning rules (Drop Duplicate Rows, Sanitize Sentinel Nulls, Scrub PII, Normalize Dates) and set split count.
-6. Click **Deploy to Grid** and start a worker (`start_worker.bat` or Docker) to process the tasks!
+3. Choose **Workload Strategy** (`Structured CSV Dataset Cleaning` or `Unstructured Text / JSONL Cleaning`), **Target Worker Pool** (`public_pool`), and **Compute Acceleration Mode** (`Any`, `GPU Accelerated`, or `CPU Only`).
+4. Upload `datasets/sample_dirty_50mb.csv`, `datasets/sample_dirty_text.jsonl`, or `datasets/sample_dirty_text.txt` (auto-syncs strategy on file selection).
+5. Toggle desired cleaning rules (CSV rules or Text NLP rules including minimum word threshold and optional JSONL `text_field`) and click **Deploy to Grid**.
+6. Inspect live terminal logs, audit KPIs, drop-reason histograms, and **Dirty vs Clean** previews in `/orchestrator/job/[id]`, then download `{job_id}_final_deliverable.zip`.
 
 ---
 
@@ -366,29 +386,41 @@ python generate_crypto_payload.py
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/v1/jobs` | Lists all active and completed jobs. |
-| `POST` | `/api/v1/jobs/upload_and_submit` | Multipart form submission: uploads raw payload to MinIO, slices tasks, and publishes to RabbitMQ. |
-| `GET` | `/api/v1/jobs/{job_id}` | Retrieves detailed status, progress, and metadata for a specific job. |
+| `GET` | `/api/v1/jobs` | Lists all active and completed jobs (excludes heavy preview payloads). |
+| `POST` | `/api/v1/jobs/upload_and_submit` | Multipart submission: validates `rules_json`, uploads raw payload to MinIO, splits chunks (`csv_cleaning` / `text_cleaning` / generic), and publishes manifests to RabbitMQ. |
+| `GET` | `/api/v1/jobs/{job_id}` | Retrieves detailed status, progress, `rules`, `audit_summary`, and metadata for a job. |
+| `GET` | `/api/v1/jobs/{job_id}/preview` | Returns bounded side-by-side Dirty vs Clean sample diffs (`preview_samples`) and `drop_reasons` counts for unstructured text jobs. |
 | `PUT` | `/api/v1/jobs/{job_id}/halt` | Halts execution of an in-progress job. |
 | `DELETE` | `/api/v1/jobs/{job_id}` | Deletes job record and associated event logs. |
-| `POST` | `/api/v1/jobs/{job_id}/task_complete`| Called by workers upon finishing a chunk to atomically increment progress. |
+| `POST` | `/api/v1/jobs/{job_id}/task_complete`| Called by workers upon finishing (or failing) a chunk to atomically update progress and trigger stitching. |
 | `GET` | `/api/v1/jobs/{job_id}/events` | Returns real-time event logs for dashboard streaming (`?after=<iso_timestamp>`). |
 | `GET` | `/api/v1/jobs/{job_id}/results` | Lists processed output files stored in MinIO. |
-| `GET` | `/api/v1/jobs/{job_id}/download` | Packages all result artifacts into an in-memory ZIP and streams download to user. |
-| `POST` | `/api/v1/workers/register` | Registers a worker node, recording CPU, GPU, and VRAM specifications. |
+| `GET` | `/api/v1/jobs/{job_id}/download` | Streams the stitched master archive (`{job_id}_master_results.zip`) or packages result files dynamically. |
+| `POST` | `/api/v1/workers/register` | Registers a worker node, recording CPU, GPU, VRAM specs, and supported capabilities. |
+| `POST` | `/api/v1/workers/{worker_id}/heartbeat` | Refreshes the worker's 15s sliding-window Redis lease. |
+| `GET` | `/api/v1/workers` | Lists currently active workers with live Redis leases. |
 
-### RabbitMQ Task Manifest Schema (Orchestrator ➔ Worker)
+### RabbitMQ Task Manifest Schema (Orchestrator -> Worker)
 ```json
 {
-  "task_id": "job-1042-task-a1b2c3",
+  "task_id": "job-1042-chunk-0",
   "job_id": "job-1042",
-  "job_type": "image",
-  "raw_data_url": "minio://daemon-jobs/job-1042/payload.zip",
+  "job_type": "text_cleaning",
+  "raw_data_url": "minio://daemon-jobs/job-1042/chunks/chunk_0.jsonl",
   "chunk_index": 0,
   "total_chunks": 10,
+  "doc_count": 100,
   "compute_mode": "any",
-  "parameters": {
-    "max_workers": 10
+  "retry_count": 0,
+  "rules": {
+    "strip_html": true,
+    "remove_boilerplate": true,
+    "normalize_unicode": true,
+    "quality_filter": true,
+    "scrub_pii": true,
+    "deduplicate": true,
+    "min_words": 30,
+    "text_field": null
   }
 }
 ```
@@ -404,6 +436,7 @@ DaeMon/
 ├── start_grid.bat                  # Control plane startup script (Docker, FastAPI, Next.js)
 ├── start_worker.bat                # Dedicated local volunteer worker node launcher
 ├── generate_dirty_csv.py           # Benchmark generator for dirty CSVs with duplicates and PII
+├── generate_dirty_text.py          # Benchmark generator for noisy unstructured JSONL / TXT corpora
 ├── README.md                       # Comprehensive project documentation
 ├── IMPLEMENTATION_PLAN.md          # Phased development master plan
 ├── .gitignore                      # Git exclusion rules
@@ -412,11 +445,12 @@ DaeMon/
 │   ├── main.py                     # Application entry point, lifespan, CORS configuration
 │   ├── requirements.txt            # Python dependencies (fastapi, uvicorn, motor, boto3, pika)
 │   ├── api/
-│   │   └── routes.py               # REST endpoints for jobs, worker registry, events, downloads
+│   │   └── routes.py               # REST endpoints for jobs, previews, worker registry, events, downloads
 │   ├── core/
 │   │   ├── splitter.py             # General task partitioner
 │   │   ├── csv_splitter.py         # Schema-agnostic streaming CSV partitioner
-│   │   └── aggregator.py           # Background state aggregator and chunk stitching logic
+│   │   ├── text_splitter.py        # Document-aware JSONL / TXT / ZIP streaming partitioner
+│   │   └── aggregator.py           # Background state aggregator, cross-chunk dedup, and stitcher
 │   ├── models/
 │   │   └── schemas.py              # Pydantic request and response models
 │   └── services/
@@ -428,11 +462,12 @@ DaeMon/
 ├── worker/                         # Headless Worker Execution Daemon
 │   ├── Dockerfile                  # CUDA 12.4 container definition with CuPy runtime
 │   ├── requirements.txt            # Python dependencies (pika, boto3, requests, cupy, pillow)
-│   ├── main.py                     # Startup sequence, CUDA smoke-test, orchestrator handshake
+│   ├── main.py                     # Startup sequence, CUDA smoke-test, capability registration
 │   ├── consumer.py                 # AMQP consumer loop, compute mode gating, event dispatch
 │   ├── storage.py                  # MinIO chunk downloader and result uploader
 │   └── strategies/                 # Polymorphic execution strategy plugins
 │       ├── csv_cleaning.py         # Tabular data cleaning: dedup, nulls, PII masking, dates
+│       ├── text_cleaning.py        # Unstructured text cleaning: HTML, boilerplate, NFC, quality, secrets
 │       ├── image_processing.py     # Sobel convolution & contrast enhancement (CuPy GPU / NumPy CPU)
 │       ├── matrix_strategy.py      # Distributed block matrix multiplication (NumPy/CuPy)
 │       ├── crypto_strategy.py      # Cryptographic SHA-256 pre-image and PoW search
@@ -440,20 +475,28 @@ DaeMon/
 │
 ├── dashboard/                      # Next.js 16+ Real-Time Web Telemetry Dashboard
 │   ├── package.json                # Dependencies (Next.js, React 19, Tailwind CSS)
-│   ├── src/app/
-│   │   ├── layout.tsx              # Root HTML layout and ThemeProvider wrapper
-│   │   ├── globals.css             # Dark terminal design system and animations
-│   │   ├── page.tsx                # Automatic redirect to /role-select
-│   │   ├── role-select/page.tsx    # Multi-role login gateway (Admin vs. Worker)
-│   │   └── (dashboard)/
-│   │       ├── layout.tsx          # Dashboard shell with bounded viewport layout
-│   │       ├── orchestrator/       # Admin control panel: metrics, active jobs, submit modal
-│   │       │   └── job/[id]/       # Real-time job inspection with live streaming terminal
-│   │       └── worker/             # Volunteer worker dashboard and execution feeds
-│   │           └── job/[id]/       # Worker-specific live task view
+│   ├── src/
+│   │   ├── components/
+│   │   │   ├── styled-select.tsx   # Custom portaled dropdown matching DaeMon card UI
+│   │   │   └── theme-provider.tsx  # Theme switching support
+│   │   └── app/
+│   │       ├── layout.tsx          # Root HTML layout and ThemeProvider wrapper
+│   │       ├── globals.css         # Light/dark terminal design tokens and animations
+│   │       ├── page.tsx            # Automatic redirect to /role-select
+│   │       ├── role-select/page.tsx # Multi-role login gateway (Admin vs. Worker)
+│   │       └── (dashboard)/
+│   │           ├── layout.tsx      # Dashboard shell with bounded viewport layout
+│   │           ├── orchestrator/   # Admin control panel: metrics, active jobs, submit modal
+│   │           │   └── job/[id]/   # Real-time job inspection, audit KPIs, Dirty vs Clean preview
+│   │           └── worker/         # Volunteer worker dashboard and onboarding snippets
+│   │               └── job/[id]/   # Worker-specific live task view
 │
-├── tests/                          # Integration and Verification Suites
-│   └── test_csv_cleaning_e2e.py    # End-to-end distributed CSV cleaning test
+├── tests/                          # Automated Unit, Route, and E2E Suites (`python -m pytest`)
+│   ├── test_csv_cleaning_e2e.py    # End-to-end distributed CSV cleaning test
+│   ├── test_text_splitter.py       # Unit tests for JSONL / TXT / ZIP partitioning
+│   ├── test_text_cleaning_worker.py# Unit tests for 6-stage NLP cleaning and consumer dispatch
+│   ├── test_text_cleaning_e2e.py   # End-to-end distributed unstructured corpus cleaning test
+│   └── test_orchestrator_text_routes.py # FastAPI upload, rules validation, preview, and download tests
 │
 ├── generate_test_images.py         # Test generator: 10 images -> payload.zip
 ├── generate_math_payload.py        # Test generator: 10 matrix blocks -> math_payload.zip

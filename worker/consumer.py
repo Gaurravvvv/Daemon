@@ -11,6 +11,7 @@ from strategies.image_processing import ImageProcessingStrategy
 from strategies.matrix_strategy import MatrixMultiplicationStrategy
 from strategies.crypto_strategy import CryptoSearchStrategy
 from strategies.csv_cleaning import CSVCleaningStrategy
+from strategies.text_cleaning import TextCleaningStrategy
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +132,8 @@ class TaskConsumer:
             
             if clean_type in ("csv", "csv_cleaning", "tabular", "data_cleaning"):
                 result = CSVCleaningStrategy.execute(task_payload)
+            elif clean_type in ("text", "text_cleaning", "jsonl", "ndjson", "unstructured", "corpus", "llm_prep"):
+                result = TextCleaningStrategy.execute(task_payload)
             elif clean_type in ("image", "image_processing"):
                 result = ImageProcessingStrategy.execute(task_payload)
             elif clean_type in ("math", "matrix", "matrix_multiplication"):
@@ -176,6 +179,14 @@ class TaskConsumer:
                         pii = result.get("pii_masked", 0)
                         thr = result.get("throughput", 0)
                         self._emit(job_id, "SUCCESS", f"{self.worker_id} cleaned chunk {chunk_index + 1}/{total_chunks}: {retained} rows retained ({dups} dups dropped, {pii} PII scrubbed) at {thr} rows/s in {elapsed}s — progress: {new_progress}%")
+                    elif clean_type in ("text", "text_cleaning", "jsonl", "ndjson", "unstructured", "corpus", "llm_prep"):
+                        retained = result.get("retained_documents", "?")
+                        dups = result.get("duplicates_removed", 0)
+                        dropped = result.get("low_quality_dropped", 0)
+                        pii = result.get("pii_masked", 0)
+                        tokens = result.get("estimated_tokens", 0)
+                        thr = result.get("throughput", 0)
+                        self._emit(job_id, "SUCCESS", f"{self.worker_id} cleaned chunk {chunk_index + 1}/{total_chunks}: {retained} docs retained ({dropped} low-quality, {dups} dups, {pii} PII scrubbed, ~{tokens} tokens) at {thr} docs/s in {elapsed}s — progress: {new_progress}%")
                     else:
                         self._emit(job_id, "SUCCESS", f"{self.worker_id} completed chunk {chunk_index + 1}/{total_chunks} [{actual_device}] in {elapsed}s — progress: {new_progress}%")
                 else:

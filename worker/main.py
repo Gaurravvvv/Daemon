@@ -108,7 +108,7 @@ def main():
     
     # Register worker with Orchestrator
     try:
-        capabilities = ["math", "crypto"]
+        capabilities = ["math", "crypto", "csv_cleaning", "text_cleaning"]
         if gpu_info["has_gpu"]:
             capabilities.extend(["image", "gpu"])
         else:
