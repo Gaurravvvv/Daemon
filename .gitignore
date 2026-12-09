@@ -79,6 +79,7 @@ daemon_worker/
 htmlcov/
 
 # Non-Runtime Docs, Reports, Slides, Papers, Designs & Planning Artifacts
+evaluation/
 Sem1_Project_Report/
 survey paper/
 ppt/
