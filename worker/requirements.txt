@@ -5,3 +5,4 @@ Pillow==11.1.0
 numpy
 cupy-cuda12x
 nvidia-cuda-nvrtc-cu12>=12.0.0
+nvidia-cuda-runtime-cu12>=12.0.0
