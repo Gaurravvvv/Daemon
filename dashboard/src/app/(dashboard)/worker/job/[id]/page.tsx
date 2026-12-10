@@ -71,8 +71,35 @@ export default function WorkerJobDetails({ params }: { params: Promise<{ id: str
   }, [events]);
 
   const [attachMode, setAttachMode] = useState<"script" | "docker">("script");
+  const [dockerTarget, setDockerTarget] = useState<"remote" | "local">("remote");
+  const [networkInfo, setNetworkInfo] = useState<{
+    master_ip?: string;
+    tailscale_ip?: string | null;
+    lan_ip?: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    const fetchNetworkInfo = async () => {
+      try {
+        const res = await fetch("http://127.0.0.1:8000/api/v1/network-info");
+        if (res.ok) {
+          setNetworkInfo(await res.json());
+        }
+      } catch (e) { /* keep local fallback if unreachable */ }
+    };
+    fetchNetworkInfo();
+  }, []);
+
+  const poolId = job?.pool_id || "public_pool";
+  const resolvedMasterIp =
+    networkInfo?.master_ip && networkInfo.master_ip !== "host.docker.internal"
+      ? networkInfo.master_ip
+      : "";
   const nativeCommand = `start_worker.bat`;
-  const dockerCommand = `docker run --rm -it --gpus all --add-host=host.docker.internal:host-gateway -e POOL_ID="${job?.pool_id || "public_pool"}" daemon-worker`;
+  const dockerCommand =
+    dockerTarget === "remote" && resolvedMasterIp
+      ? `docker run --rm -it --gpus all -e ORCHESTRATOR_URL="http://${resolvedMasterIp}:8000" -e RABBITMQ_URL="amqp://guest:guest@${resolvedMasterIp}:5672/" -e MINIO_URL="http://${resolvedMasterIp}:9090" -e POOL_ID="${poolId}" daemon-worker`
+      : `docker run --rm -it --gpus all --add-host=host.docker.internal:host-gateway -e POOL_ID="${poolId}" daemon-worker`;
 
   const copyCommand = () => {
     navigator.clipboard.writeText(attachMode === "script" ? nativeCommand : dockerCommand);
@@ -252,7 +279,35 @@ export default function WorkerJobDetails({ params }: { params: Promise<{ id: str
             </div>
           ) : (
             <div className="space-y-3 font-sans text-xs text-secondary">
-              <p>Run the containerized worker node from any terminal or directory:</p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p>Run the containerized worker node from any terminal or directory:</p>
+                {resolvedMasterIp && (
+                  <div className="flex items-center gap-1 bg-surface-container p-0.5 rounded-[6px] border border-border-base">
+                    <button
+                      type="button"
+                      onClick={() => setDockerTarget("remote")}
+                      className={`px-2 py-0.5 text-[10px] font-mono rounded-[4px] transition-all ${
+                        dockerTarget === "remote"
+                          ? "bg-primary text-on-primary font-bold"
+                          : "text-secondary hover:text-foreground"
+                      }`}
+                    >
+                      Network ({resolvedMasterIp})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDockerTarget("local")}
+                      className={`px-2 py-0.5 text-[10px] font-mono rounded-[4px] transition-all ${
+                        dockerTarget === "local"
+                          ? "bg-primary text-on-primary font-bold"
+                          : "text-secondary hover:text-foreground"
+                      }`}
+                    >
+                      Localhost
+                    </button>
+                  </div>
+                )}
+              </div>
               <div className="p-3 bg-surface-container border border-border-base rounded-[8px] font-mono text-[11px] text-primary break-all select-all overflow-x-auto">
                 {dockerCommand}
               </div>

@@ -2,7 +2,11 @@ from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Query
 from fastapi.responses import StreamingResponse
 import os
 import io
+import ipaddress
 import json
+import shutil
+import socket
+import subprocess
 import tempfile
 import zipfile
 from typing import List, Optional, Dict, Any
@@ -48,15 +52,115 @@ def _compute_wall_time_seconds(started_at: Optional[str], completed_at: str) -> 
         return None
 
 
-def _worker_completion_update(worker_id: Optional[str], inc_field: str) -> Dict[str, Any]:
-    """Build atomic MongoDB update operator recording chunk count and participating system ID."""
+def _worker_completion_update(
+    worker_id: Optional[str],
+    inc_field: str,
+    req: Optional[TaskCompleteRequest] = None,
+) -> Dict[str, Any]:
+    """Build atomic MongoDB update operator recording chunk count, timing, and participating system ID."""
     update_ops: Dict[str, Any] = {"$inc": {inc_field: 1}}
     cleaned_wid = (worker_id or "").strip()
     if cleaned_wid:
         safe_wid = cleaned_wid.replace(".", "_").replace("$", "_")
         update_ops["$inc"][f"worker_chunks.{safe_wid}"] = 1
         update_ops["$addToSet"] = {"workers_participated": cleaned_wid}
+        if req is not None and req.execution_time_s is not None:
+            update_ops["$inc"][f"worker_times.{safe_wid}"] = round(max(0.0, float(req.execution_time_s)), 3)
+    if req is not None:
+        detail: Dict[str, Any] = {
+            "chunk_index": req.chunk_index,
+            "worker_id": cleaned_wid or None,
+            "status": req.status,
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if req.execution_time_s is not None:
+            detail["execution_time_s"] = round(max(0.0, float(req.execution_time_s)), 3)
+        if req.device:
+            detail["device"] = req.device
+        update_ops["$push"] = {"chunk_details": detail}
     return update_ops
+
+
+def _build_execution_report_payload(job: Dict[str, Any]) -> Dict[str, Any]:
+    """Build a structured JSON evaluation report with per-worker chunks, timings, and total wall time."""
+    workers_participated = list(job.get("workers_participated") or [])
+    raw_chunks = dict(job.get("worker_chunks") or {})
+    raw_times = dict(job.get("worker_times") or {})
+    chunk_details = sorted(
+        list(job.get("chunk_details") or []),
+        key=lambda item: (item.get("chunk_index") is None, item.get("chunk_index") or 0),
+    )
+
+    seen_safe = set()
+    worker_ids = []
+    for wid in workers_participated + list(raw_chunks.keys()):
+        safe = wid.replace(".", "_").replace("$", "_")
+        if safe not in seen_safe:
+            seen_safe.add(safe)
+            worker_ids.append(wid)
+    workers_breakdown = []
+    for wid in worker_ids:
+        safe_wid = wid.replace(".", "_").replace("$", "_")
+        chunks = int(raw_chunks.get(safe_wid, raw_chunks.get(wid, 0)))
+        raw_t = raw_times.get(safe_wid, raw_times.get(wid))
+        if raw_t is None and chunk_details:
+            matched_times = [
+                float(c["execution_time_s"])
+                for c in chunk_details
+                if c.get("worker_id") == wid and c.get("execution_time_s") is not None
+            ]
+            raw_t = sum(matched_times) if matched_times else None
+        total_t = round(float(raw_t), 3) if raw_t is not None else None
+        workers_breakdown.append({
+            "worker_id": wid,
+            "chunks_completed": chunks,
+            "total_time_seconds": total_t,
+            "avg_chunk_time_seconds": round(total_t / chunks, 3) if (total_t is not None and chunks > 0) else None,
+        })
+
+    audit_summary = job.get("audit_summary") or {}
+    wall_time_s = job.get("wall_time_seconds")
+    if wall_time_s is None and job.get("created_at") and job.get("completed_at"):
+        wall_time_s = _compute_wall_time_seconds(job.get("created_at"), job.get("completed_at"))
+
+    summed_worker_time = round(sum(w["total_time_seconds"] for w in workers_breakdown if w["total_time_seconds"] is not None), 3)
+    compute_time_s = (
+        summed_worker_time
+        if summed_worker_time > 0
+        else audit_summary.get("total_cleaning_time_seconds")
+    )
+    effective_speedup = (
+        round(float(compute_time_s) / float(wall_time_s), 2)
+        if (wall_time_s and float(wall_time_s) > 0 and compute_time_s and float(compute_time_s) > 0)
+        else audit_summary.get("effective_speedup")
+    )
+    total_workers = int(job.get("total_systems_used") or len(workers_participated) or len(raw_chunks))
+
+    return {
+        "job_id": job.get("job_id"),
+        "job_name": job.get("job_name"),
+        "job_type": job.get("job_type"),
+        "pool_id": job.get("pool_id"),
+        "compute_mode": job.get("compute_mode"),
+        "status": job.get("status"),
+        "created_at": job.get("created_at"),
+        "completed_at": job.get("completed_at"),
+        "total_chunks": job.get("total_chunks"),
+        "completed_chunks": job.get("completed_chunks"),
+        "failed_chunks": job.get("failed_chunks", 0),
+        "total_workers": total_workers,
+        "total_systems_used": total_workers,
+        "total_wall_time_seconds": wall_time_s,
+        "total_compute_time_seconds": compute_time_s,
+        "effective_speedup": effective_speedup,
+        "workers": workers_breakdown,
+        "worker_chunks": raw_chunks,
+        "worker_times_seconds": {
+            k: round(float(v), 3) for k, v in raw_times.items() if v is not None
+        },
+        "chunk_details": chunk_details,
+        "audit_summary": audit_summary,
+    }
 
 
 def _normalize_job_type(raw_type: str) -> str:
@@ -172,6 +276,8 @@ async def submit_job(job_request: JobSubmitRequest):
         "failed_chunks": 0,
         "workers_participated": [],
         "worker_chunks": {},
+        "worker_times": {},
+        "chunk_details": [],
         "rules": persisted_rules,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -261,6 +367,8 @@ async def upload_and_submit(
         "failed_chunks": 0,
         "workers_participated": [],
         "worker_chunks": {},
+        "worker_times": {},
+        "chunk_details": [],
         "rules": cleaning_rules,
         "created_at": datetime.now(timezone.utc).isoformat()
     }
@@ -375,7 +483,7 @@ async def task_complete(job_id: str, req: TaskCompleteRequest):
     if req.status == "failed":
         result = await db.db.jobs.find_one_and_update(
             {"job_id": job_id},
-            _worker_completion_update(req.worker_id, "failed_chunks"),
+            _worker_completion_update(req.worker_id, "failed_chunks", req),
             return_document=True
         )
         failed_count = result.get("failed_chunks", 1)
@@ -410,7 +518,7 @@ async def task_complete(job_id: str, req: TaskCompleteRequest):
     # Case B: Task Succeeded
     result = await db.db.jobs.find_one_and_update(
         {"job_id": job_id},
-        _worker_completion_update(req.worker_id, "completed_chunks"),
+        _worker_completion_update(req.worker_id, "completed_chunks", req),
         return_document=True
     )
     
@@ -515,6 +623,21 @@ async def download_results(job_id: str):
         headers={"Content-Disposition": f"attachment; filename={job_id}_results.zip"}
     )
 
+
+@router.get("/jobs/{job_id}/report.json")
+async def download_job_report_json(job_id: str):
+    """Download structured JSON evaluation telemetry (worker count, per-worker chunks & times, total wall time)."""
+    job = await db.db.jobs.find_one({"job_id": job_id})
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    payload = _build_execution_report_payload(job)
+    report_bytes = json.dumps(payload, indent=2).encode("utf-8")
+    return StreamingResponse(
+        io.BytesIO(report_bytes),
+        media_type="application/json",
+        headers={"Content-Disposition": f"attachment; filename={job_id}_execution_report.json"},
+    )
+
 # ── Worker Heartbeat & Registry Endpoints ──
 
 @router.post("/workers/register", response_model=WorkerRegisterResponse)
@@ -558,3 +681,58 @@ async def list_workers():
         w["status"] = "online" if is_live else "offline"
         workers.append(w)
     return {"workers": workers, "active_count": len(active_worker_ids)}
+
+
+def _detect_master_network() -> Dict[str, Optional[str]]:
+    """Detect the Master PC's reachable Tailscale and LAN IPv4 addresses."""
+    override = (os.environ.get("MASTER_PUBLIC_IP") or os.environ.get("DAEMON_MASTER_IP") or "").strip() or None
+    tailscale_ip: Optional[str] = None
+    lan_ip: Optional[str] = None
+
+    if shutil.which("tailscale"):
+        try:
+            out = subprocess.check_output(["tailscale", "ip", "-4"], text=True, timeout=2).strip().splitlines()
+            if out:
+                tailscale_ip = out[0].strip()
+        except Exception:
+            pass
+
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.connect(("8.8.8.8", 80))
+        candidate = sock.getsockname()[0]
+        sock.close()
+        if candidate and not candidate.startswith("127."):
+            addr = ipaddress.IPv4Address(candidate)
+            if addr in ipaddress.IPv4Network("100.64.0.0/10"):
+                tailscale_ip = tailscale_ip or candidate
+            else:
+                lan_ip = candidate
+    except Exception:
+        pass
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip.startswith("127."):
+                continue
+            addr = ipaddress.IPv4Address(ip)
+            if not tailscale_ip and addr in ipaddress.IPv4Network("100.64.0.0/10"):
+                tailscale_ip = ip
+            elif not lan_ip and addr.is_private:
+                lan_ip = ip
+    except Exception:
+        pass
+
+    recommended = override or tailscale_ip or lan_ip or "host.docker.internal"
+    return {
+        "master_ip": recommended,
+        "tailscale_ip": tailscale_ip,
+        "lan_ip": lan_ip,
+    }
+
+
+@router.get("/network-info")
+async def get_network_info():
+    """Return Master IP info so the dashboard generates copy-ready remote worker commands."""
+    return _detect_master_network()

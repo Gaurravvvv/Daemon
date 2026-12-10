@@ -30,6 +30,11 @@ def _compute_execution_stats(job: dict) -> dict:
     """Compute participating worker count, per-worker chunks, and wall-clock execution time."""
     workers_participated = list(job.get("workers_participated") or [])
     worker_chunks = dict(job.get("worker_chunks") or {})
+    worker_times = {
+        k: round(float(v), 3)
+        for k, v in (job.get("worker_times") or {}).items()
+        if v is not None
+    }
     total_systems = int(job.get("total_systems_used") or max(len(workers_participated), len(worker_chunks)))
 
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -51,6 +56,7 @@ def _compute_execution_stats(job: dict) -> dict:
         "total_systems_used": total_systems,
         "workers_participated": workers_participated,
         "worker_chunks": worker_chunks,
+        "worker_times_seconds": worker_times,
         "wall_time_seconds": wall_time_s,
         "completed_at": completed_at,
     }
@@ -67,6 +73,8 @@ def _attach_execution_stats(target: dict, exec_stats: dict, compute_time_s: floa
     target["total_systems_used"] = exec_stats["total_systems_used"]
     target["workers_participated"] = exec_stats["workers_participated"]
     target["worker_chunks"] = exec_stats["worker_chunks"]
+    if exec_stats.get("worker_times_seconds"):
+        target["worker_times_seconds"] = exec_stats["worker_times_seconds"]
     target["wall_time_seconds"] = wall_s
     if effective_speedup is not None:
         target["effective_speedup"] = effective_speedup
@@ -101,6 +109,7 @@ class StateAggregator:
             "total_systems_used": exec_stats["total_systems_used"],
             "workers_participated": exec_stats["workers_participated"],
             "worker_chunks": exec_stats["worker_chunks"],
+            "worker_times_seconds": exec_stats["worker_times_seconds"],
             "wall_time_seconds": exec_stats["wall_time_seconds"],
             "stitched_at": datetime.now(timezone.utc).isoformat(),
             "artifact_count": len(files)

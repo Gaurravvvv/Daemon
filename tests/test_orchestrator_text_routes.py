@@ -98,6 +98,10 @@ class _FakeJobsCollection:
                     arr = doc.setdefault(key, [])
                     if val not in arr:
                         arr.append(val)
+            if "$push" in update:
+                for key, val in update["$push"].items():
+                    arr = doc.setdefault(key, [])
+                    arr.append(val)
 
     async def find_one_and_update(self, query: dict, update: dict, return_document: bool = False):
         await self.update_one(query, update)
@@ -364,10 +368,12 @@ def test_task_complete_tracks_systems_and_wall_time(route_client, monkeypatch):
         "failed_chunks": 0,
         "workers_participated": [],
         "worker_chunks": {},
+        "worker_times": {},
+        "chunk_details": [],
         "created_at": started_at,
     })
 
-    for idx, wid in enumerate(("node-alpha.local", "node-beta", "node-alpha.local")):
+    for idx, (wid, dur_s) in enumerate((("node-alpha.local", 1.2), ("node-beta", 1.5), ("node-alpha.local", 0.8))):
         resp = client.post(
             "/api/v1/jobs/job-stats-1/task_complete",
             json={
@@ -375,6 +381,8 @@ def test_task_complete_tracks_systems_and_wall_time(route_client, monkeypatch):
                 "chunk_index": idx,
                 "status": "success",
                 "worker_id": wid,
+                "execution_time_s": dur_s,
+                "device": "CPU",
             },
         )
         assert resp.status_code == 200
@@ -391,5 +399,36 @@ def test_task_complete_tracks_systems_and_wall_time(route_client, monkeypatch):
     assert stored["total_systems_used"] == 2
     assert set(stored["workers_participated"]) == {"node-alpha.local", "node-beta"}
     assert stored["worker_chunks"] == {"node-alpha_local": 2, "node-beta": 1}
+    assert stored["worker_times"] == {"node-alpha_local": 2.0, "node-beta": 1.5}
     assert stored["completed_at"] is not None
     assert stored["wall_time_seconds"] >= 3.0
+
+    report_resp = client.get("/api/v1/jobs/job-stats-1/report.json")
+    assert report_resp.status_code == 200
+    assert report_resp.headers["content-type"].startswith("application/json")
+    assert "job-stats-1_execution_report.json" in report_resp.headers["content-disposition"]
+    report = report_resp.json()
+    assert report["total_workers"] == 2
+    assert report["total_compute_time_seconds"] == 3.5
+    assert report["total_wall_time_seconds"] >= 3.0
+    assert len(report["chunk_details"]) == 3
+    workers_map = {w["worker_id"]: w for w in report["workers"]}
+    assert workers_map["node-alpha.local"]["chunks_completed"] == 2
+    assert workers_map["node-alpha.local"]["total_time_seconds"] == 2.0
+    assert workers_map["node-alpha.local"]["avg_chunk_time_seconds"] == 1.0
+    assert workers_map["node-beta"]["chunks_completed"] == 1
+    assert workers_map["node-beta"]["total_time_seconds"] == 1.5
+    assert client.get("/api/v1/jobs/missing-job/report.json").status_code == 404
+
+
+def test_network_info_endpoint(route_client, monkeypatch):
+    client, _, _, _ = route_client
+    resp = client.get("/api/v1/network-info")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert "master_ip" in body and body["master_ip"]
+
+    monkeypatch.setenv("MASTER_PUBLIC_IP", "100.99.88.77")
+    override_resp = client.get("/api/v1/network-info")
+    assert override_resp.status_code == 200
+    assert override_resp.json()["master_ip"] == "100.99.88.77"

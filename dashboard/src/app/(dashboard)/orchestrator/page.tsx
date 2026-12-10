@@ -12,6 +12,11 @@ export default function OrchestratorDashboard() {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadBytes, setUploadBytes] = useState<{ loaded: number; total: number }>({ loaded: 0, total: 0 });
+  const [uploadStage, setUploadStage] = useState<"idle" | "uploading" | "partitioning">("idle");
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const uploadXhrRef = useRef<XMLHttpRequest | null>(null);
   const [activeJobs, setActiveJobs] = useState<any[]>([]);
   const [activeWorkerCount, setActiveWorkerCount] = useState<number>(0);
   const [searchQuery, setSearchQuery] = useState("");
@@ -41,10 +46,27 @@ export default function OrchestratorDashboard() {
     return () => clearInterval(interval);
   }, []);
 
+  const handleCloseSubmitModal = () => {
+    if (uploadXhrRef.current) {
+      uploadXhrRef.current.abort();
+      uploadXhrRef.current = null;
+    }
+    setShowSubmitModal(false);
+    setSelectedFile(null);
+    setIsSubmitting(false);
+    setUploadStage("idle");
+    setUploadProgress(0);
+    setUploadError(null);
+  };
+
   const handleCreateJob = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setIsSubmitting(true);
-    
+    setUploadError(null);
+    setUploadProgress(0);
+    setUploadStage("uploading");
+    setUploadBytes({ loaded: 0, total: selectedFile?.size || 0 });
+
     const formData = new FormData(e.currentTarget);
     const activeStrategy = String(formData.get("job_type") || selectedJobType);
     const rules =
@@ -76,24 +98,73 @@ export default function OrchestratorDashboard() {
             clean_headers: true,
           };
     formData.append("rules_json", JSON.stringify(rules));
-    
+
     try {
-      const res = await fetch("http://127.0.0.1:8000/api/v1/jobs/upload_and_submit", {
-        method: "POST",
-        body: formData,
+      const data = await new Promise<{ job_id?: string }>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        uploadXhrRef.current = xhr;
+        xhr.open("POST", "http://127.0.0.1:8000/api/v1/jobs/upload_and_submit");
+
+        xhr.upload.onprogress = (evt) => {
+          if (evt.lengthComputable && evt.total > 0) {
+            const pct = Math.min(100, Math.round((evt.loaded / evt.total) * 100));
+            setUploadProgress(pct);
+            setUploadBytes({ loaded: evt.loaded, total: evt.total });
+            if (pct >= 100) {
+              setUploadStage("partitioning");
+            }
+          }
+        };
+
+        xhr.upload.onload = () => {
+          setUploadProgress(100);
+          setUploadStage("partitioning");
+        };
+
+        xhr.onload = () => {
+          uploadXhrRef.current = null;
+          let parsed: { job_id?: string; detail?: string } = {};
+          try {
+            parsed = JSON.parse(xhr.responseText || "{}");
+          } catch {
+            parsed = {};
+          }
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve(parsed);
+          } else {
+            reject(new Error(parsed.detail || `Failed to submit job (HTTP ${xhr.status}).`));
+          }
+        };
+
+        xhr.onerror = () => {
+          uploadXhrRef.current = null;
+          reject(new Error("Failed to submit job. Please ensure the backend is running on port 8000."));
+        };
+
+        xhr.onabort = () => {
+          uploadXhrRef.current = null;
+          reject(new Error("UPLOAD_ABORTED"));
+        };
+
+        xhr.send(formData);
       });
-      
-      const data = await res.json();
+
       setShowSubmitModal(false);
       setSelectedFile(null);
       setIsSubmitting(false);
-      
+      setUploadStage("idle");
+      setUploadProgress(0);
+
       if (data.job_id) {
         router.push(`/orchestrator/job/${data.job_id}`);
       }
-    } catch (e) {
-      alert("Failed to submit job. Please ensure the backend is running on port 8000.");
+    } catch (err) {
       setIsSubmitting(false);
+      setUploadStage("idle");
+      setUploadProgress(0);
+      if (err instanceof Error && err.message !== "UPLOAD_ABORTED") {
+        setUploadError(err.message);
+      }
     }
   };
 
@@ -177,10 +248,7 @@ export default function OrchestratorDashboard() {
               </div>
               <button 
                 type="button"
-                onClick={() => {
-                  setShowSubmitModal(false);
-                  setSelectedFile(null);
-                }} 
+                onClick={handleCloseSubmitModal} 
                 className="text-secondary hover:text-foreground p-1.5 rounded-[6px] hover:bg-surface transition-colors inline-flex items-center justify-center"
                 title="Close Modal"
               >
@@ -509,6 +577,37 @@ export default function OrchestratorDashboard() {
                 </div>
               </div>
 
+              {/* Upload Progress & Stage Indicator */}
+              {isSubmitting && (
+                <div className="p-3 bg-surface-container/70 border border-border-base rounded-[10px] space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                    <span className="text-foreground font-medium flex items-center gap-1.5 min-w-0 truncate">
+                      <span className="material-symbols-outlined text-[14px] text-primary animate-spin shrink-0">sync</span>
+                      <span className="truncate">
+                        {uploadStage === "partitioning"
+                          ? "Upload complete. Slicing & queueing tasks..."
+                          : `Uploading file...${uploadBytes.total > 0 ? ` (${(uploadBytes.loaded / (1024 * 1024)).toFixed(1)} / ${(uploadBytes.total / (1024 * 1024)).toFixed(1)} MB)` : ""}`}
+                      </span>
+                    </span>
+                    <span className="text-primary font-bold shrink-0">{uploadProgress}%</span>
+                  </div>
+                  <div className="w-full h-2 bg-bg-subtle rounded-full overflow-hidden border border-border-base/60">
+                    <div
+                      className={`h-full bg-primary rounded-full transition-all duration-150 ${
+                        uploadStage === "partitioning" ? "animate-pulse" : ""
+                      }`}
+                      style={{ width: `${uploadProgress}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {uploadError && (
+                <div className="p-2.5 bg-error-crimson/10 border border-error-crimson/30 rounded-[8px] text-xs font-mono text-error-crimson">
+                  {uploadError}
+                </div>
+              )}
+
               {/* Footer */}
               <div className="pt-3 border-t border-border-base flex items-center justify-between gap-3 shrink-0">
                 <div className="text-[11px] font-mono text-secondary hidden sm:flex items-center gap-1.5">
@@ -518,10 +617,7 @@ export default function OrchestratorDashboard() {
                 <div className="flex items-center gap-3 ml-auto">
                   <button 
                     type="button" 
-                    onClick={() => {
-                      setShowSubmitModal(false);
-                      setSelectedFile(null);
-                    }} 
+                    onClick={handleCloseSubmitModal} 
                     className="px-4 py-2 text-xs micro-label text-secondary hover:text-foreground hover:bg-surface-container transition-all rounded-[8px] border border-transparent"
                   >
                     Cancel
@@ -533,7 +629,7 @@ export default function OrchestratorDashboard() {
                   >
                     {isSubmitting ? (
                       <>
-                        <span>Deploying</span>
+                        <span>{uploadStage === "partitioning" ? "Dispatching" : `Uploading ${uploadProgress}%`}</span>
                         <span className="material-symbols-outlined text-[14px] animate-spin">sync</span>
                       </>
                     ) : (

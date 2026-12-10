@@ -34,6 +34,8 @@ class TaskCompleteRequest(BaseModel):
     status: Optional[str] = "success"  # "success" or "failed"
     chunk_index: Optional[int] = None
     worker_id: Optional[str] = None
+    execution_time_s: Optional[float] = None
+    device: Optional[str] = None
     error_message: Optional[str] = None
 
 class VerifyPasswordRequest(BaseModel):

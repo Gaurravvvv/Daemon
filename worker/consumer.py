@@ -164,7 +164,9 @@ class TaskConsumer:
                         "total_chunks": total_chunks,
                         "status": "success",
                         "chunk_index": chunk_index,
-                        "worker_id": self.worker_id
+                        "worker_id": self.worker_id,
+                        "execution_time_s": elapsed,
+                        "device": str(actual_device),
                     },
                     timeout=5
                 )

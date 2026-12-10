@@ -276,13 +276,23 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
             </div>
             
             {job.status === "completed" && (
-              <a
-                href={`http://127.0.0.1:8000/api/v1/jobs/${resolvedParams.id}/download`}
-                className="btn-interactive px-3 py-1.5 bg-primary text-on-primary text-xs micro-label font-bold rounded-[8px] inline-flex items-center gap-1.5 shadow-sm"
-              >
-                <span className="material-symbols-outlined text-[15px]">download</span>
-                Download ZIP
-              </a>
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href={`http://127.0.0.1:8000/api/v1/jobs/${resolvedParams.id}/report.json`}
+                  download={`${resolvedParams.id}_execution_report.json`}
+                  className="btn-interactive px-3 py-1.5 bg-surface border border-border-base hover:border-primary text-foreground text-xs micro-label font-bold rounded-[8px] inline-flex items-center gap-1.5 shadow-sm"
+                >
+                  <span className="material-symbols-outlined text-[15px]">data_object</span>
+                  Download JSON
+                </a>
+                <a
+                  href={`http://127.0.0.1:8000/api/v1/jobs/${resolvedParams.id}/download`}
+                  className="btn-interactive px-3 py-1.5 bg-primary text-on-primary text-xs micro-label font-bold rounded-[8px] inline-flex items-center gap-1.5 shadow-sm"
+                >
+                  <span className="material-symbols-outlined text-[15px]">download</span>
+                  Download ZIP
+                </a>
+              </div>
             )}
           </div>
           <p className="text-xs sm:text-sm font-sans text-secondary truncate">{job.job_name || 'Unnamed Compute Job'}</p>
@@ -687,13 +697,23 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
               {job.status === "halted" ? "Job Halted" : "Halt Entire Job"}
             </button>
             {job.status === "completed" && (
-              <a
-                href={`http://127.0.0.1:8000/api/v1/jobs/${resolvedParams.id}/download`}
-                className="btn-interactive w-full sm:w-auto px-4 py-2 bg-primary text-on-primary border border-primary hover:opacity-95 micro-label rounded-[8px] inline-flex items-center justify-center gap-2 transition-all shadow-sm font-bold"
-              >
-                <span className="material-symbols-outlined text-[16px]">download</span>
-                Download Output Deliverable
-              </a>
+              <>
+                <a
+                  href={`http://127.0.0.1:8000/api/v1/jobs/${resolvedParams.id}/report.json`}
+                  download={`${resolvedParams.id}_execution_report.json`}
+                  className="btn-interactive w-full sm:w-auto px-4 py-2 bg-surface border border-border-base hover:border-primary text-foreground micro-label rounded-[8px] inline-flex items-center justify-center gap-2 transition-all shadow-sm font-bold"
+                >
+                  <span className="material-symbols-outlined text-[16px]">data_object</span>
+                  Download Execution JSON
+                </a>
+                <a
+                  href={`http://127.0.0.1:8000/api/v1/jobs/${resolvedParams.id}/download`}
+                  className="btn-interactive w-full sm:w-auto px-4 py-2 bg-primary text-on-primary border border-primary hover:opacity-95 micro-label rounded-[8px] inline-flex items-center justify-center gap-2 transition-all shadow-sm font-bold"
+                >
+                  <span className="material-symbols-outlined text-[16px]">download</span>
+                  Download Output Deliverable
+                </a>
+              </>
             )}
           </div>
         </div>
