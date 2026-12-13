@@ -37,6 +37,10 @@ class TaskCompleteRequest(BaseModel):
     execution_time_s: Optional[float] = None
     device: Optional[str] = None
     error_message: Optional[str] = None
+    round: Optional[int] = None
+    num_samples: Optional[int] = None
+    train_loss: Optional[float] = None
+    train_acc: Optional[float] = None
 
 class VerifyPasswordRequest(BaseModel):
     password: str

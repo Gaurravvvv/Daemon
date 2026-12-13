@@ -1,3 +1,4 @@
+import importlib.util
 import os
 import sys
 import logging
@@ -15,9 +16,37 @@ logger = logging.getLogger(__name__)
 
 
 def probe_gpu() -> dict:
-    """Detect GPU hardware, test kernel execution, and return info dict."""
+    """Detect GPU hardware via torch.cuda or CuPy fallback, test kernel execution, and return info dict."""
     if os.environ.get("FORCE_CPU", "").lower() in ("1", "true", "yes"):
         return {"has_gpu": False, "reason": "FORCE_CPU environment variable enabled"}
+
+    try:
+        import torch
+        if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+            device_count = torch.cuda.device_count()
+            device_id = int(os.environ.get("GPU_DEVICE_ID", "0"))
+            if device_id >= device_count or device_id < 0:
+                device_id = 0
+            props = torch.cuda.get_device_properties(device_id)
+            test_tensor = torch.zeros(2, dtype=torch.float32, device=f"cuda:{device_id}")
+            test_tensor += 1.0
+            torch.cuda.synchronize(device_id)
+            del test_tensor
+            torch.cuda.empty_cache()
+
+            return {
+                "has_gpu": True,
+                "backend": "torch",
+                "device_id": device_id,
+                "device_name": props.name,
+                "vram_gb": round(props.total_memory / (1024**3), 1),
+                "cuda_version": str(torch.version.cuda or "12.4"),
+                "device_count": device_count,
+            }
+    except ImportError:
+        pass
+    except Exception as e:
+        logger.warning(f"PyTorch CUDA probe failed, falling back to CuPy: {e}")
 
     try:
         import cupy as cp  # type: ignore
@@ -109,6 +138,8 @@ def main():
     # Register worker with Orchestrator
     try:
         capabilities = ["math", "crypto", "csv_cleaning", "text_cleaning"]
+        if importlib.util.find_spec("torch") is not None:
+            capabilities.append("model_training")
         if gpu_info["has_gpu"]:
             capabilities.extend(["image", "gpu"])
         else:

@@ -90,10 +90,21 @@ class StateAggregator:
         or organized image bundle), and writes the master deliverable archive.
         """
         logger.info(f"Stitching results for job {job_id}...")
-        job = await db.db.jobs.find_one({"job_id": job_id})
-        if not job:
-            logger.warning(f"Job {job_id} not found for stitching.")
-            return
+        if hasattr(db.db.jobs, "find_one_and_update"):
+            claimed = await db.db.jobs.find_one_and_update(
+                {"job_id": job_id, "stitched": {"$ne": True}},
+                {"$set": {"stitched": True}},
+            )
+            if not claimed:
+                logger.info(f"Job {job_id} not found or already stitched/claimed; skipping.")
+                return
+            job = claimed
+        else:
+            job = await db.db.jobs.find_one({"job_id": job_id})
+            if not job or job.get("stitched") is True:
+                logger.info(f"Job {job_id} not found or already stitched; skipping.")
+                return
+            await db.db.jobs.update_one({"job_id": job_id}, {"$set": {"stitched": True}})
 
         exec_stats = _compute_execution_stats(job)
         job_type = str(job.get("job_type", "image")).lower()
@@ -409,6 +420,83 @@ class StateAggregator:
                     summary_metadata["crypto_matches"] = len(all_found)
                     summary_metadata["total_hashes"] = total_hashes
 
+                # 2b. Distributed PyTorch Model Training (FedAvg): Package weights, preprocessor, and training report
+                elif job_type in ("model_training", "training", "train", "ml_training", "nn_training", "fedavg", "pytorch"):
+                    training_mode = str(
+                        job.get("training_mode")
+                        or (job.get("rules") or {}).get("training_mode")
+                        or "preset"
+                    ).strip().lower()
+                    preset = job.get("preset") or (job.get("rules") or {}).get("preset")
+                    current_round = int(job.get("current_round") or 1)
+                    total_rounds = int(job.get("total_rounds") or 1)
+
+                    weights_url = job.get("latest_global_weights_url")
+                    if weights_url and str(weights_url).startswith("minio://"):
+                        weights_key = str(weights_url)[len("minio://"):].split("/", 1)[1]
+                    elif weights_url:
+                        weights_key = str(weights_url)
+                    else:
+                        weights_key = f"{job_id}/rounds/round_{current_round}/global_model.pt"
+
+                    weights_bytes = storage.download_file(weights_key)
+                    if training_mode == "custom":
+                        zf.writestr("trained_weights.pt", weights_bytes)
+                    else:
+                        zf.writestr("model.pt", weights_bytes)
+                        preproc_url = job.get("preprocessor_url")
+                        if preproc_url:
+                            if str(preproc_url).startswith("minio://"):
+                                preproc_key = str(preproc_url)[len("minio://"):].split("/", 1)[1]
+                            else:
+                                preproc_key = str(preproc_url)
+                            preproc_bytes = storage.download_file(preproc_key)
+                            zf.writestr("preprocessor.json", preproc_bytes)
+
+                    round_history = list(job.get("round_history") or [])
+                    final_metrics = round_history[-1] if round_history else {}
+                    gpus_used = []
+                    for item in (job.get("chunk_details") or []):
+                        dev = item.get("device")
+                        if dev and "cpu" not in str(dev).lower() and dev not in gpus_used:
+                            gpus_used.append(str(dev))
+
+                    worker_time_total = sum(exec_stats.get("worker_times_seconds", {}).values())
+                    if worker_time_total > 0:
+                        total_compute_time = round(float(worker_time_total), 3)
+                    else:
+                        chunk_times = [
+                            float(c["execution_time_s"])
+                            for c in (job.get("chunk_details") or [])
+                            if c.get("execution_time_s") is not None
+                        ]
+                        if chunk_times:
+                            total_compute_time = round(sum(chunk_times), 3)
+                        else:
+                            round_times = [
+                                float(r["avg_shard_time_s"]) * int(r.get("shards_succeeded") or 1)
+                                for r in round_history
+                                if r.get("avg_shard_time_s") is not None
+                            ]
+                            total_compute_time = round(sum(round_times), 3)
+
+                    training_report = _attach_execution_stats({
+                        "job_id": job_id,
+                        "job_name": job.get("job_name", ""),
+                        "dataset_type": "Model Training (PyTorch FedAvg)",
+                        "training_mode": training_mode,
+                        "preset": preset,
+                        "total_rounds": total_rounds,
+                        "rounds_completed": len(round_history),
+                        "round_history": round_history,
+                        "final_metrics": final_metrics,
+                        "gpus_used": gpus_used,
+                        "total_compute_time_seconds": total_compute_time,
+                    }, exec_stats, total_compute_time)
+
+                    zf.writestr("training_report.json", json.dumps(training_report, indent=2).encode("utf-8"))
+                    summary_metadata["training_summary"] = training_report
+
                 # 3. Image Workloads: Organize into edges & enhanced directories
                 else:
                     for f in files:
@@ -445,6 +533,8 @@ class StateAggregator:
                 update_doc["audit_summary"] = summary_metadata["cleaning_summary"]
                 if "preview_samples" in summary_metadata["cleaning_summary"]:
                     update_doc["preview_samples"] = summary_metadata["cleaning_summary"]["preview_samples"]
+            elif "training_summary" in summary_metadata:
+                update_doc["audit_summary"] = summary_metadata["training_summary"]
 
             await db.db.jobs.update_one(
                 {"job_id": job_id},
@@ -474,6 +564,16 @@ class StateAggregator:
                     )
                 else:
                     msg = f"Dataset cleaning complete! {audit['total_clean_rows']} clean rows produced ({audit['total_duplicates_removed']} duplicates dropped, {audit['total_pii_entities_masked']} PII scrubbed, {audit['total_null_cells_sanitized']} nulls sanitized). {exec_note} Deliverable ready for download."
+            elif "training_summary" in summary_metadata:
+                tsum = summary_metadata["training_summary"]
+                fm = tsum.get("final_metrics") or {}
+                loss_val = fm.get("val_loss") if fm.get("val_loss") is not None else fm.get("train_loss")
+                acc_val = fm.get("val_accuracy") if fm.get("val_accuracy") is not None else fm.get("train_accuracy")
+                msg = (
+                    f"Distributed model training ({tsum.get('training_mode', 'preset')}) complete across "
+                    f"{tsum.get('rounds_completed', 0)}/{tsum.get('total_rounds', 1)} rounds "
+                    f"(loss={loss_val}, acc={acc_val}). {exec_note} Deliverable ready for download."
+                )
             else:
                 msg = f"Artifacts successfully stitched into master archive ({len(files)} files, {len(master_zip_bytes)//1024} KB). {exec_note} Ready for download."
 
@@ -489,6 +589,10 @@ class StateAggregator:
 
         except Exception as e:
             logger.error(f"Failed to stitch results for job {job_id}: {e}", exc_info=True)
+            try:
+                await db.db.jobs.update_one({"job_id": job_id}, {"$set": {"stitched": False}})
+            except Exception:
+                pass
 
 
 async def monitor_jobs():
@@ -505,6 +609,10 @@ async def monitor_jobs():
             # 1. Check for processing jobs that have completed all chunks but aren't stitched yet
             cursor = db.db.jobs.find({"status": "processing"})
             async for job in cursor:
+                if job.get("stitched"):
+                    continue
+                if job.get("job_type") == "model_training" and job.get("current_round", 1) < job.get("total_rounds", 1):
+                    continue
                 total = job.get("total_chunks", 1)
                 completed = job.get("completed_chunks", 0)
                 if completed >= total and total > 0:

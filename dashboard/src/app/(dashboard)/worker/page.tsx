@@ -37,6 +37,22 @@ export default function WorkerDashboard() {
       case "tabular":
       case "data_cleaning":
         return "CSV Dataset Cleaning";
+      case "text_cleaning":
+      case "text":
+      case "jsonl":
+      case "ndjson":
+      case "unstructured":
+      case "corpus":
+      case "llm_prep":
+        return "Text / JSONL Cleaning";
+      case "model_training":
+      case "training":
+      case "train":
+      case "ml_training":
+      case "nn_training":
+      case "fedavg":
+      case "pytorch":
+        return "Distributed Model Training";
       case "math":
       case "matrix":
         return "Matrix Compute";

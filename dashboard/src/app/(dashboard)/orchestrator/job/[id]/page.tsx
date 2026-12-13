@@ -187,6 +187,14 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
       case "corpus":
       case "llm_prep":
         return "Text / JSONL Cleaning";
+      case "model_training":
+      case "training":
+      case "train":
+      case "ml_training":
+      case "nn_training":
+      case "fedavg":
+      case "pytorch":
+        return "Model Training";
       case "math":
       case "matrix":
         return "Matrix Compute";
@@ -216,9 +224,55 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
     }
   };
 
+  const isTrainingJob = [
+    "model_training",
+    "training",
+    "train",
+    "ml_training",
+    "nn_training",
+    "fedavg",
+    "pytorch",
+  ].includes((job?.job_type || "").toLowerCase());
+
+  const roundHistory: any[] = Array.isArray(job?.round_history)
+    ? job.round_history
+    : Array.isArray(job?.audit_summary?.round_history)
+      ? job.audit_summary.round_history
+      : [];
+  const latestRound = roundHistory.length > 0 ? roundHistory[roundHistory.length - 1] : null;
+  const currentRound = Number(job?.current_round || roundHistory.length || 1);
+  const totalRounds = Number(job?.total_rounds || job?.audit_summary?.total_rounds || 1);
+  const trainingModeLabel =
+    (job?.training_mode || job?.audit_summary?.training_mode || job?.rules?.training_mode) === "custom"
+      ? "Custom model.py"
+      : String(job?.preset || job?.audit_summary?.preset || job?.rules?.preset || "tabular_classifier").replace(/_/g, " ");
+  const trainingModeRaw = String(
+    job?.training_mode || job?.audit_summary?.training_mode || job?.rules?.training_mode || "preset"
+  ).toLowerCase();
+
+  const latestLossVal = latestRound ? (latestRound.val_loss ?? latestRound.train_loss) : null;
+  const latestAccVal = latestRound ? (latestRound.val_accuracy ?? latestRound.train_accuracy) : null;
+  const latestRmseVal = latestRound ? latestRound.val_rmse : null;
+
+  const gpusFromAudit: string[] = Array.isArray(job?.audit_summary?.gpus_used)
+    ? job.audit_summary.gpus_used
+    : [];
+  const devicesFromHistory: string[] = Array.from(
+    new Set(
+      roundHistory.flatMap((r) => (Array.isArray(r?.devices) ? r.devices : [])).filter(Boolean)
+    )
+  );
+  const trainingComputeCount =
+    gpusFromAudit.length > 0
+      ? gpusFromAudit.length
+      : devicesFromHistory.length > 0
+        ? devicesFromHistory.length
+        : (job?.total_systems_used ?? job?.workers_participated?.length ?? 0);
+
   const isTextAudit = Boolean(
-    job?.audit_summary?.dataset_type?.toLowerCase().includes("unstructured") ||
-      (job?.audit_summary && "documents_retained" in job.audit_summary)
+    !isTrainingJob &&
+      (job?.audit_summary?.dataset_type?.toLowerCase().includes("unstructured") ||
+        (job?.audit_summary && "documents_retained" in job.audit_summary))
   );
 
   const dropReasonEntries: [string, number][] = Object.entries(
@@ -349,9 +403,20 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
 
             <div className="card-interactive bg-surface border border-border-base p-2.5 rounded-[10px] flex flex-col justify-between shadow-sm min-h-[72px]">
               <span className="micro-label text-secondary text-[10px] mb-1">Partitions</span>
-              <span className="kpi-numeral text-base text-foreground mt-0.5">
-                {job?.completed_chunks || 0} / {job?.total_chunks || 10}
-              </span>
+              {isTrainingJob ? (
+                <>
+                  <span className="kpi-numeral text-base text-foreground mt-0.5">
+                    Round {currentRound} / {totalRounds}
+                  </span>
+                  <span className="text-[10px] font-mono text-secondary truncate max-w-full mt-0.5">
+                    {job?.completed_chunks || 0} / {job?.total_chunks || 0} shards
+                  </span>
+                </>
+              ) : (
+                <span className="kpi-numeral text-base text-foreground mt-0.5">
+                  {job?.completed_chunks || 0} / {job?.total_chunks || 10}
+                </span>
+              )}
             </div>
 
             <div
@@ -405,8 +470,256 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
           </div>
         </div>
 
+        {/* Training Progress & Round Metrics Card */}
+        {isTrainingJob && (
+          <div className="bg-surface border border-border-base rounded-[16px] shadow-sm p-4 sm:p-5 space-y-4 shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-base pb-3">
+              <span className="micro-label font-bold text-primary flex items-center gap-2">
+                <span className="material-symbols-outlined text-[18px]">model_training</span>
+                Training Progress &amp; Round Metrics
+              </span>
+              <div className="flex items-center gap-1.5">
+                <span className="ide-chip text-[10px] text-secondary capitalize">
+                  {trainingModeLabel}
+                </span>
+                <span className="ide-chip text-[10px] font-bold text-primary border-primary/40 bg-primary/5">
+                  Round {currentRound} / {totalRounds}
+                </span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className="p-3 bg-surface-container rounded-[10px] border border-border-base">
+                <span className="micro-label text-secondary text-[10px] block mb-1">Current Round</span>
+                <span className="kpi-numeral text-lg text-primary">
+                  {currentRound} / {totalRounds}
+                </span>
+              </div>
+              <div className="p-3 bg-surface-container rounded-[10px] border border-border-base">
+                <span className="micro-label text-secondary text-[10px] block mb-1">Latest Loss</span>
+                <span className="kpi-numeral text-lg text-foreground">
+                  {latestLossVal != null ? Number(latestLossVal).toFixed(4) : "--"}
+                </span>
+              </div>
+              <div className="p-3 bg-surface-container rounded-[10px] border border-border-base">
+                <span className="micro-label text-secondary text-[10px] block mb-1">
+                  {latestAccVal == null && latestRmseVal != null ? "Latest RMSE" : "Latest Accuracy"}
+                </span>
+                <span className="kpi-numeral text-lg text-success-emerald">
+                  {latestAccVal != null
+                    ? `${(Number(latestAccVal) * 100).toFixed(1)}%`
+                    : latestRmseVal != null
+                      ? Number(latestRmseVal).toFixed(4)
+                      : "--"}
+                </span>
+              </div>
+              <div className="p-3 bg-surface-container rounded-[10px] border border-border-base">
+                <span className="micro-label text-secondary text-[10px] block mb-1">GPUs / Nodes</span>
+                <span className="kpi-numeral text-lg text-foreground">
+                  {trainingComputeCount}
+                </span>
+              </div>
+            </div>
+
+            {/* Compact Pure-SVG Convergence Chart */}
+            <div className="bg-bg-subtle border border-border-base rounded-[10px] p-3 space-y-2">
+              <div className="flex items-center justify-between text-[10px] font-mono text-secondary">
+                <span>Round Convergence</span>
+                <div className="flex items-center gap-3">
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-2 h-2 rounded-full bg-amber-400"></span>
+                    Loss
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-2 h-2 rounded-full bg-primary"></span>
+                    Accuracy
+                  </span>
+                </div>
+              </div>
+
+              {roundHistory.length === 0 ? (
+                <div className="h-[120px] flex items-center justify-center text-xs font-mono text-secondary">
+                  Awaiting first FedAvg round aggregation...
+                </div>
+              ) : (() => {
+                const padLeft = 32;
+                const padRight = 16;
+                const padTop = 14;
+                const padBottom = 24;
+                const plotW = 420 - padLeft - padRight;
+                const plotH = 150 - padTop - padBottom;
+
+                const lossVals = roundHistory.map((r) => {
+                  const v = r.val_loss ?? r.train_loss;
+                  return v != null ? Number(v) : null;
+                });
+                const validLosses = lossVals.filter((v): v is number => v !== null && Number.isFinite(v));
+                const minLoss = validLosses.length > 0 ? Math.min(...validLosses) : 0;
+                const maxLoss = validLosses.length > 0 ? Math.max(...validLosses) : 1;
+                const lossSpan = maxLoss - minLoss;
+
+                const xForIdx = (idx: number) =>
+                  roundHistory.length === 1
+                    ? padLeft + plotW / 2
+                    : padLeft + (idx / (roundHistory.length - 1)) * plotW;
+
+                const lossPoints = roundHistory
+                  .map((r, idx) => {
+                    const v = r.val_loss ?? r.train_loss;
+                    if (v == null || !Number.isFinite(Number(v))) return null;
+                    const norm = lossSpan > 1e-9 ? (Number(v) - minLoss) / lossSpan : 0.5;
+                    const x = xForIdx(idx);
+                    const y = padTop + (1 - norm) * plotH;
+                    return { x, y, val: Number(v), round: Number(r.round || idx + 1) };
+                  })
+                  .filter((p): p is { x: number; y: number; val: number; round: number } => p !== null);
+
+                const accPoints = roundHistory
+                  .map((r, idx) => {
+                    const v = r.val_accuracy ?? r.train_accuracy;
+                    if (v == null || !Number.isFinite(Number(v))) return null;
+                    const clamped = Math.max(0, Math.min(1, Number(v)));
+                    const x = xForIdx(idx);
+                    const y = padTop + (1 - clamped) * plotH;
+                    return { x, y, val: Number(v), round: Number(r.round || idx + 1) };
+                  })
+                  .filter((p): p is { x: number; y: number; val: number; round: number } => p !== null);
+
+                return (
+                  <svg viewBox="0 0 420 150" className="w-full h-36 overflow-visible">
+                    {[0, 0.5, 1].map((frac) => {
+                      const gy = padTop + frac * plotH;
+                      return (
+                        <line
+                          key={frac}
+                          x1={padLeft}
+                          y1={gy}
+                          x2={padLeft + plotW}
+                          y2={gy}
+                          stroke="currentColor"
+                          strokeOpacity={0.12}
+                          strokeDasharray="3 3"
+                          className="text-secondary"
+                        />
+                      );
+                    })}
+
+                    {lossPoints.length > 1 && (
+                      <polyline
+                        fill="none"
+                        stroke="#fbbf24"
+                        strokeWidth="2"
+                        strokeLinejoin="round"
+                        strokeLinecap="round"
+                        points={lossPoints.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ")}
+                      />
+                    )}
+                    {accPoints.length > 1 && (
+                      <polyline
+                        fill="none"
+                        stroke="var(--color-primary, #38bdf8)"
+                        strokeWidth="2"
+                        strokeLinejoin="round"
+                        strokeLinecap="round"
+                        points={accPoints.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ")}
+                      />
+                    )}
+
+                    {lossPoints.map((p) => (
+                      <circle key={`loss-${p.round}`} cx={p.x} cy={p.y} r="3.5" fill="#fbbf24">
+                        <title>{`Round ${p.round}: Loss ${p.val.toFixed(4)}`}</title>
+                      </circle>
+                    ))}
+                    {accPoints.map((p) => (
+                      <circle
+                        key={`acc-${p.round}`}
+                        cx={p.x}
+                        cy={p.y}
+                        r="3.5"
+                        fill="var(--color-primary, #38bdf8)"
+                      >
+                        <title>{`Round ${p.round}: Accuracy ${(p.val * 100).toFixed(1)}%`}</title>
+                      </circle>
+                    ))}
+
+                    {roundHistory.map((r, idx) => (
+                      <text
+                        key={`lbl-${idx}`}
+                        x={xForIdx(idx)}
+                        y={144}
+                        textAnchor="middle"
+                        fontSize="9"
+                        className="fill-secondary font-mono"
+                      >
+                        R{r.round || idx + 1}
+                      </text>
+                    ))}
+                  </svg>
+                );
+              })()}
+            </div>
+
+            {/* Clean Round Summary Table */}
+            {roundHistory.length > 0 && (
+              <div className="bg-bg-subtle border border-border-base rounded-[10px] overflow-x-auto custom-scrollbar">
+                <table className="w-full text-left border-collapse font-mono text-[11px]">
+                  <thead>
+                    <tr className="border-b border-border-base text-[10px] text-secondary uppercase">
+                      <th className="px-3 py-2 font-semibold">Round</th>
+                      <th className="px-3 py-2 font-semibold">Loss</th>
+                      <th className="px-3 py-2 font-semibold">Acc / RMSE</th>
+                      <th className="px-3 py-2 font-semibold">Samples</th>
+                      <th className="px-3 py-2 font-semibold text-right">Shards</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {roundHistory.map((r, idx) => {
+                      const loss = r.val_loss ?? r.train_loss;
+                      const acc = r.val_accuracy ?? r.train_accuracy;
+                      const rmse = r.val_rmse;
+                      return (
+                        <tr key={r.round ?? idx} className="border-b border-border-base/50 last:border-0">
+                          <td className="px-3 py-2 text-foreground font-semibold">R{r.round ?? idx + 1}</td>
+                          <td className="px-3 py-2 text-foreground">
+                            {loss != null ? Number(loss).toFixed(4) : "--"}
+                          </td>
+                          <td className="px-3 py-2 text-success-emerald">
+                            {acc != null
+                              ? `${(Number(acc) * 100).toFixed(1)}%`
+                              : rmse != null
+                                ? `RMSE ${Number(rmse).toFixed(4)}`
+                                : "--"}
+                          </td>
+                          <td className="px-3 py-2 text-secondary">
+                            {r.samples != null ? Number(r.samples).toLocaleString() : "--"}
+                          </td>
+                          <td className="px-3 py-2 text-secondary text-right">
+                            {r.shards_succeeded ?? "--"}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {job.status === "completed" && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border-base/60 text-xs font-mono text-secondary">
+                <span className="inline-flex items-center gap-1.5 text-foreground">
+                  <span className="material-symbols-outlined text-[15px] text-primary">inventory_2</span>
+                  {trainingModeRaw === "custom"
+                    ? "Deliverables: trained_weights.pt + training_report.json"
+                    : "Deliverables: model.pt + preprocessor.json + training_report.json"}
+                </span>
+                <span>Use Download ZIP or Download JSON above</span>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Dataset Cleaning Audit Card (if available) */}
-        {job?.audit_summary && (
+        {!isTrainingJob && job?.audit_summary && (
           <div className="bg-surface border border-border-base rounded-[16px] shadow-sm p-4 sm:p-5 space-y-3.5 shrink-0">
             <div className="flex items-center justify-between border-b border-border-base pb-3">
               <span className="micro-label font-bold text-primary flex items-center gap-2">

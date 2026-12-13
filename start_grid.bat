@@ -10,7 +10,7 @@ echo ===================================================
 :: Ensure working directory is always repository root
 cd /d "%~dp0"
 
-:: 1. Detect and Activate Python Virtual Environment
+:: 1. Detect, Create (if missing), and Activate Python Virtual Environment
 set "VENV_ACTIVATE="
 if exist "%~dp0venv\Scripts\activate.bat" (
     set "VENV_ACTIVATE=%~dp0venv\Scripts\activate.bat"
@@ -18,27 +18,46 @@ if exist "%~dp0venv\Scripts\activate.bat" (
 ) else if exist "%~dp0orchestrator\venv\Scripts\activate.bat" (
     set "VENV_ACTIVATE=%~dp0orchestrator\venv\Scripts\activate.bat"
     echo [OK] Found orchestrator virtual environment: orchestrator\venv\
-)
-
-if defined VENV_ACTIVATE (
-    echo [..] Activating Python Virtual Environment...
-    call "%VENV_ACTIVATE%"
-    echo [OK] Virtual Environment Activated successfully.
 ) else (
-    echo [WARNING] No virtual environment found in .\venv or .\orchestrator\venv!
-    echo [WARNING] Running with system default Python.
+    echo [..] No virtual environment found. Creating orchestrator\venv...
+    python -m venv "%~dp0orchestrator\venv"
+    if errorlevel 1 (
+        echo [ERROR] Failed to create virtual environment at orchestrator\venv.
+        pause
+        exit /b 1
+    )
+    set "VENV_ACTIVATE=%~dp0orchestrator\venv\Scripts\activate.bat"
+    echo [OK] Created orchestrator virtual environment: orchestrator\venv\
 )
 
-python -c "import fastapi, uvicorn, motor, pydantic, redis, pika, boto3, numpy" >nul 2>&1
+echo [..] Activating Python Virtual Environment...
+call "%VENV_ACTIVATE%"
 if errorlevel 1 (
-    echo [..] Installing missing Orchestrator Python packages...
+    echo [ERROR] Failed to activate virtual environment: %VENV_ACTIVATE%
+    pause
+    exit /b 1
+)
+echo [OK] Virtual Environment Activated: %VIRTUAL_ENV%
+
+echo [..] Verifying Orchestrator requirements in venv...
+call :verify_orchestrator_reqs
+if errorlevel 1 (
+    echo [..] Installing missing Orchestrator packages into active venv...
     python -m pip install -r "%~dp0orchestrator\requirements.txt"
     if errorlevel 1 (
         echo [ERROR] Failed to install Orchestrator dependencies from orchestrator\requirements.txt.
         pause
         exit /b 1
     )
+    echo [..] Re-verifying all Orchestrator requirements in venv...
+    call :verify_orchestrator_reqs
+    if errorlevel 1 (
+        echo [ERROR] Verification failed: some packages from orchestrator\requirements.txt are still missing or broken in venv.
+        pause
+        exit /b 1
+    )
 )
+echo [OK] All Orchestrator requirements verified in venv. Proceeding...
 
 :: 2. Boot Docker Infrastructure
 echo.
@@ -110,3 +129,8 @@ echo  To start a worker node and process tasks, run:
 echo    start_worker.bat
 echo ===================================================
 echo You may minimize this console.
+exit /b 0
+
+:verify_orchestrator_reqs
+python -c "import importlib.metadata as m, re, sys; req_file = sys.argv[1]; installed = {re.sub(r'[-_.]+', '-', (d.metadata['Name'] or '')).lower() for d in m.distributions()}; missing = []; [missing.append(pkg) for line in open(req_file, encoding='utf-8') for s in [line.split('#', 1)[0].strip()] if s for pkg in [re.split(r'[=<>~;\[]|' + chr(33), s.split(';', 1)[0], maxsplit=1)[0].strip()] if pkg and re.sub(r'[-_.]+', '-', pkg).lower() not in installed]; (print('[MISSING] Packages not installed in venv: ' + ', '.join(missing)), sys.exit(1)) if missing else None; import fastapi, uvicorn, motor, pydantic, pydantic_settings, redis, pika, boto3, dotenv, numpy, torch, PIL; print('[OK] Verified ' + str(len(installed)) + ' venv packages (including torch ' + torch.__version__ + ').')" "%~dp0orchestrator\requirements.txt"
+exit /b %errorlevel%

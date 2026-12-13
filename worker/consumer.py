@@ -13,6 +13,21 @@ from strategies.crypto_strategy import CryptoSearchStrategy
 from strategies.csv_cleaning import CSVCleaningStrategy
 from strategies.text_cleaning import TextCleaningStrategy
 
+try:
+    from strategies.model_training import ModelTrainingStrategy
+except ImportError:
+    ModelTrainingStrategy = None
+
+TRAINING_STRATEGY_ALIASES = (
+    "model_training",
+    "training",
+    "train",
+    "ml_training",
+    "nn_training",
+    "fedavg",
+    "pytorch",
+)
+
 logger = logging.getLogger(__name__)
 
 class TaskConsumer:
@@ -120,20 +135,44 @@ class TaskConsumer:
             except requests.exceptions.RequestException as e:
                 logger.warning(f"Could not reach orchestrator for status check, proceeding anyway: {e}")
             
-            # Determine device tag for events
-            device_tag = "GPU" if self.gpu_info.get("has_gpu") else "CPU"
-            
+            # Determine actual execution device for this strategy & compute_mode
+            clean_type = str(job_type).lower().strip()
+            gpu_capable_strategy = clean_type in (
+                "image", "image_processing",
+                "math", "matrix", "matrix_multiplication",
+                "crypto", "cryptography", "pow",
+                *TRAINING_STRATEGY_ALIASES,
+            )
+            device_tag = (
+                "GPU"
+                if (gpu_capable_strategy and self.gpu_info.get("has_gpu") and compute_mode != "cpu_only")
+                else "CPU"
+            )
+
+            # Base daemon-worker containers without PyTorch must requeue training tasks for daemon-worker-train
+            if clean_type in TRAINING_STRATEGY_ALIASES and ModelTrainingStrategy is None:
+                logger.warning(f"Task {task_id} requires PyTorch runtime (daemon-worker-train). Requeuing...")
+                self._emit(
+                    job_id,
+                    "WARNING",
+                    f"{self.worker_id} lacks PyTorch runtime for training task - requeued for daemon-worker-train",
+                )
+                time.sleep(2)
+                ch.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
+                return
+
             # Execute the correct strategy
             logger.info(f"Executing strategy '{job_type}' for task {task_id} on [{device_tag}]...")
             self._emit(job_id, "INFO", f"{self.worker_id} processing chunk {chunk_index + 1} [{device_tag}] (strategy: {job_type})")
-            
+
             start_time = time.time()
-            clean_type = str(job_type).lower().strip()
             
             if clean_type in ("csv", "csv_cleaning", "tabular", "data_cleaning"):
                 result = CSVCleaningStrategy.execute(task_payload)
             elif clean_type in ("text", "text_cleaning", "jsonl", "ndjson", "unstructured", "corpus", "llm_prep"):
                 result = TextCleaningStrategy.execute(task_payload)
+            elif clean_type in TRAINING_STRATEGY_ALIASES:
+                result = ModelTrainingStrategy.execute(task_payload)
             elif clean_type in ("image", "image_processing"):
                 result = ImageProcessingStrategy.execute(task_payload)
             elif clean_type in ("math", "matrix", "matrix_multiplication"):
@@ -144,7 +183,7 @@ class TaskConsumer:
                 result = DummyMathStrategy.execute(task_payload)
             
             elapsed = round(time.time() - start_time, 2)
-            actual_device = result.get("device", device_tag)
+            actual_device = result.get("device") or device_tag
             
             # If strategy fell back to CPU, dynamically demote worker to avoid claiming further gpu_only jobs
             if "fallback" in str(actual_device).lower() and self.gpu_info.get("has_gpu"):
@@ -158,16 +197,23 @@ class TaskConsumer:
             
             # Ping Orchestrator to update progress
             try:
+                complete_payload = {
+                    "total_chunks": total_chunks,
+                    "status": "success",
+                    "chunk_index": chunk_index,
+                    "worker_id": self.worker_id,
+                    "execution_time_s": elapsed,
+                    "device": str(actual_device),
+                    "round": task_payload.get("round"),
+                }
+                if clean_type in TRAINING_STRATEGY_ALIASES:
+                    complete_payload["num_samples"] = result.get("sample_count")
+                    complete_payload["train_loss"] = result.get("loss")
+                    complete_payload["train_acc"] = result.get("accuracy")
+
                 resp = requests.post(
                     f"{self.orchestrator_url}/api/v1/jobs/{job_id}/task_complete",
-                    json={
-                        "total_chunks": total_chunks,
-                        "status": "success",
-                        "chunk_index": chunk_index,
-                        "worker_id": self.worker_id,
-                        "execution_time_s": elapsed,
-                        "device": str(actual_device),
-                    },
+                    json=complete_payload,
                     timeout=5
                 )
                 if resp.ok:
@@ -180,7 +226,7 @@ class TaskConsumer:
                         dups = result.get("duplicates_removed", 0)
                         pii = result.get("pii_masked", 0)
                         thr = result.get("throughput", 0)
-                        self._emit(job_id, "SUCCESS", f"{self.worker_id} cleaned chunk {chunk_index + 1}/{total_chunks}: {retained} rows retained ({dups} dups dropped, {pii} PII scrubbed) at {thr} rows/s in {elapsed}s — progress: {new_progress}%")
+                        self._emit(job_id, "SUCCESS", f"{self.worker_id} cleaned chunk {chunk_index + 1}/{total_chunks} [{actual_device}]: {retained} rows retained ({dups} dups dropped, {pii} PII scrubbed) at {thr} rows/s in {elapsed}s — progress: {new_progress}%")
                     elif clean_type in ("text", "text_cleaning", "jsonl", "ndjson", "unstructured", "corpus", "llm_prep"):
                         retained = result.get("retained_documents", "?")
                         dups = result.get("duplicates_removed", 0)
@@ -188,7 +234,14 @@ class TaskConsumer:
                         pii = result.get("pii_masked", 0)
                         tokens = result.get("estimated_tokens", 0)
                         thr = result.get("throughput", 0)
-                        self._emit(job_id, "SUCCESS", f"{self.worker_id} cleaned chunk {chunk_index + 1}/{total_chunks}: {retained} docs retained ({dropped} low-quality, {dups} dups, {pii} PII scrubbed, ~{tokens} tokens) at {thr} docs/s in {elapsed}s — progress: {new_progress}%")
+                        self._emit(job_id, "SUCCESS", f"{self.worker_id} cleaned chunk {chunk_index + 1}/{total_chunks} [{actual_device}]: {retained} docs retained ({dropped} low-quality, {dups} dups, {pii} PII scrubbed, ~{tokens} tokens) at {thr} docs/s in {elapsed}s — progress: {new_progress}%")
+                    elif clean_type in TRAINING_STRATEGY_ALIASES:
+                        round_num = result.get("round", task_payload.get("round", 1))
+                        samples = result.get("sample_count", "?")
+                        loss_val = result.get("loss", "?")
+                        acc_val = result.get("accuracy")
+                        acc_str = f", acc={acc_val:.4f}" if isinstance(acc_val, (int, float)) else ""
+                        self._emit(job_id, "SUCCESS", f"{self.worker_id} trained round {round_num} chunk {chunk_index + 1}/{total_chunks} [{actual_device}]: {samples} samples, loss={loss_val}{acc_str} in {elapsed}s - progress: {new_progress}%")
                     else:
                         self._emit(job_id, "SUCCESS", f"{self.worker_id} completed chunk {chunk_index + 1}/{total_chunks} [{actual_device}] in {elapsed}s — progress: {new_progress}%")
                 else:
@@ -234,7 +287,8 @@ class TaskConsumer:
                             "status": "failed",
                             "error_message": str(e),
                             "chunk_index": chunk_index,
-                            "worker_id": self.worker_id
+                            "worker_id": self.worker_id,
+                            "round": task_payload.get("round") if task_payload else None,
                         },
                         timeout=5
                     )

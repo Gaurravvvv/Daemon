@@ -9,6 +9,14 @@ export default function OrchestratorDashboard() {
   const router = useRouter();
   const [showSubmitModal, setShowSubmitModal] = useState(false);
   const [selectedJobType, setSelectedJobType] = useState("csv_cleaning");
+  const [poolId, setPoolId] = useState("public_pool");
+  const [computeMode, setComputeMode] = useState("any");
+  const [trainingMode, setTrainingMode] = useState<"preset" | "custom">("preset");
+  const [selectedPreset, setSelectedPreset] = useState<
+    "tabular_classifier" | "tabular_regressor" | "text_classifier" | "image_classifier"
+  >("tabular_classifier");
+  const [customModelFile, setCustomModelFile] = useState<File | null>(null);
+  const modelFileInputRef = useRef<HTMLInputElement>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -52,6 +60,12 @@ export default function OrchestratorDashboard() {
       uploadXhrRef.current = null;
     }
     setShowSubmitModal(false);
+    setSelectedJobType("csv_cleaning");
+    setPoolId("public_pool");
+    setComputeMode("any");
+    setTrainingMode("preset");
+    setSelectedPreset("tabular_classifier");
+    setCustomModelFile(null);
     setSelectedFile(null);
     setIsSubmitting(false);
     setUploadStage("idle");
@@ -61,16 +75,64 @@ export default function OrchestratorDashboard() {
 
   const handleCreateJob = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    setIsSubmitting(true);
     setUploadError(null);
+
+    const formData = new FormData(e.currentTarget);
+    const activeStrategy = String(formData.get("job_type") || selectedJobType);
+
+    if (activeStrategy === "model_training" && trainingMode === "custom") {
+      const activePool = String(formData.get("pool_id") || poolId).trim().toLowerCase();
+      const activePassword = String(formData.get("password") || "").trim();
+      if (activePool === "public_pool" && !activePassword) {
+        setUploadError("Custom model.py requires a Private Pool or an Access Password.");
+        return;
+      }
+      if (!customModelFile) {
+        setUploadError("Please select a custom model.py file to upload.");
+        return;
+      }
+      formData.set("model_file", customModelFile);
+    }
+
+    setIsSubmitting(true);
     setUploadProgress(0);
     setUploadStage("uploading");
     setUploadBytes({ loaded: 0, total: selectedFile?.size || 0 });
 
-    const formData = new FormData(e.currentTarget);
-    const activeStrategy = String(formData.get("job_type") || selectedJobType);
     const rules =
-      activeStrategy === "text_cleaning"
+      activeStrategy === "model_training"
+        ? (() => {
+            const parsedRounds = Number(formData.get("train_rounds") || 5);
+            const parsedEpochs = Number(formData.get("train_local_epochs") || 2);
+            const parsedBatchSize = Number(formData.get("train_batch_size") || 32);
+            const parsedLr = Number(formData.get("train_learning_rate") || 0.001);
+            const targetColRaw = String(formData.get("train_target_column") || "").trim();
+            const textFieldRaw = String(formData.get("train_text_field") || "").trim();
+            const labelFieldRaw = String(formData.get("train_label_field") || "").trim();
+            return {
+              training_mode: trainingMode,
+              preset: trainingMode === "preset" ? selectedPreset : null,
+              target_column: targetColRaw || null,
+              text_field: textFieldRaw || null,
+              label_field: labelFieldRaw || null,
+              rounds:
+                Number.isFinite(parsedRounds) && parsedRounds >= 1
+                  ? Math.min(50, Math.round(parsedRounds))
+                  : 5,
+              local_epochs:
+                Number.isFinite(parsedEpochs) && parsedEpochs >= 1
+                  ? Math.min(20, Math.round(parsedEpochs))
+                  : 2,
+              batch_size:
+                Number.isFinite(parsedBatchSize) && parsedBatchSize >= 4
+                  ? Math.min(256, Math.round(parsedBatchSize))
+                  : 32,
+              learning_rate:
+                Number.isFinite(parsedLr) && parsedLr > 0 ? parsedLr : 0.001,
+              val_split_ratio: 0.15,
+            };
+          })()
+        : activeStrategy === "text_cleaning"
         ? (() => {
             const parsedMinWords = Number(formData.get("rule_text_min_words") || 30);
             const textFieldRaw = String(formData.get("rule_text_field") || "").trim();
@@ -214,6 +276,14 @@ export default function OrchestratorDashboard() {
       case "corpus":
       case "llm_prep":
         return "Text / LLM Corpus";
+      case "model_training":
+      case "training":
+      case "train":
+      case "ml_training":
+      case "nn_training":
+      case "fedavg":
+      case "pytorch":
+        return "Model Training";
       case "math":
       case "matrix":
       case "matrix_multiplication":
@@ -276,7 +346,15 @@ export default function OrchestratorDashboard() {
                   <StyledSelect
                     name="job_type"
                     value={selectedJobType}
-                    onChange={(val) => setSelectedJobType(val)}
+                    onChange={(val) => {
+                      setSelectedJobType(val);
+                      setUploadError(null);
+                      if (val === "model_training") {
+                        setComputeMode("gpu_only");
+                      } else {
+                        setComputeMode("any");
+                      }
+                    }}
                     options={[
                       {
                         value: "csv_cleaning",
@@ -289,6 +367,12 @@ export default function OrchestratorDashboard() {
                         label: "Unstructured Text / JSONL Cleaning",
                         badge: "LLM & RAG Prep",
                         description: "Strip HTML/boilerplate, filter noise, scrub secrets, and stitch corpus",
+                      },
+                      {
+                        value: "model_training",
+                        label: "Model Training (Distributed GPU)",
+                        badge: "PyTorch FedAvg",
+                        description: "Train built-in NN presets or custom model.py across GPU nodes",
                       },
                       {
                         value: "math",
@@ -317,7 +401,8 @@ export default function OrchestratorDashboard() {
                     <label className="micro-label text-secondary block mb-1.5">Target Worker Pool</label>
                     <StyledSelect
                       name="pool_id"
-                      defaultValue="public_pool"
+                      value={poolId}
+                      onChange={(val) => setPoolId(val)}
                       options={[
                         {
                           value: "public_pool",
@@ -336,7 +421,8 @@ export default function OrchestratorDashboard() {
                     <label className="micro-label text-secondary block mb-1.5">Compute Acceleration Mode</label>
                     <StyledSelect
                       name="compute_mode"
-                      defaultValue="any"
+                      value={computeMode}
+                      onChange={(val) => setComputeMode(val)}
                       options={[
                         {
                           value: "any",
@@ -484,12 +570,228 @@ export default function OrchestratorDashboard() {
                 </div>
               )}
 
+              {/* Distributed GPU Model Training Configuration */}
+              {selectedJobType === "model_training" && (
+                <div className="p-4 bg-surface-container/60 rounded-[12px] border border-border-base space-y-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="micro-label text-primary font-bold">Model Training Configuration</span>
+                    <div className="flex items-center gap-1 bg-surface p-0.5 rounded-[8px] border border-border-base">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTrainingMode("preset");
+                          setUploadError(null);
+                        }}
+                        className={`px-2.5 py-1 text-[11px] font-mono rounded-[6px] transition-all ${
+                          trainingMode === "preset"
+                            ? "bg-primary text-on-primary font-bold"
+                            : "text-secondary hover:text-foreground"
+                        }`}
+                      >
+                        Built-in Presets
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTrainingMode("custom");
+                          setUploadError(null);
+                        }}
+                        className={`px-2.5 py-1 text-[11px] font-mono rounded-[6px] transition-all ${
+                          trainingMode === "custom"
+                            ? "bg-primary text-on-primary font-bold"
+                            : "text-secondary hover:text-foreground"
+                        }`}
+                      >
+                        Custom model.py
+                      </button>
+                    </div>
+                  </div>
+
+                  {trainingMode === "preset" ? (
+                    <div className="space-y-2.5">
+                      <div>
+                        <label className="micro-label text-secondary text-[10px] block mb-1">Neural Network Preset</label>
+                        <StyledSelect
+                          value={selectedPreset}
+                          onChange={(val) =>
+                            setSelectedPreset(
+                              val as "tabular_classifier" | "tabular_regressor" | "text_classifier" | "image_classifier"
+                            )
+                          }
+                          options={[
+                            {
+                              value: "tabular_classifier",
+                              label: "Tabular Classifier (MLP)",
+                              badge: ".CSV",
+                              description: "Multi-layer perceptron for categorical CSV targets",
+                            },
+                            {
+                              value: "tabular_regressor",
+                              label: "Tabular Regressor (MLP)",
+                              badge: ".CSV",
+                              description: "Multi-layer perceptron for continuous numeric CSV targets",
+                            },
+                            {
+                              value: "text_classifier",
+                              label: "Text Classifier (CNN)",
+                              badge: ".JSONL / .TXT",
+                              description: "Token embedding network for labeled text classification",
+                            },
+                            {
+                              value: "image_classifier",
+                              label: "Image Classifier (CNN)",
+                              badge: ".ZIP",
+                              description: "Convolutional network for class-folder image archives",
+                            },
+                          ]}
+                        />
+                      </div>
+
+                      {(selectedPreset === "tabular_classifier" || selectedPreset === "tabular_regressor") && (
+                        <div>
+                          <label className="micro-label text-secondary text-[10px] block mb-1">
+                            Target Column (Optional)
+                          </label>
+                          <input
+                            type="text"
+                            name="train_target_column"
+                            placeholder="Defaults to last CSV column"
+                            className="w-full h-9 bg-surface border border-border-base px-3 text-xs font-mono text-foreground focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary rounded-[8px] placeholder:text-secondary/50"
+                          />
+                        </div>
+                      )}
+
+                      {selectedPreset === "text_classifier" && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div>
+                            <label className="micro-label text-secondary text-[10px] block mb-1">
+                              Text Field (Optional)
+                            </label>
+                            <input
+                              type="text"
+                              name="train_text_field"
+                              placeholder="text"
+                              className="w-full h-9 bg-surface border border-border-base px-3 text-xs font-mono text-foreground focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary rounded-[8px] placeholder:text-secondary/50"
+                            />
+                          </div>
+                          <div>
+                            <label className="micro-label text-secondary text-[10px] block mb-1">
+                              Label Field (Optional)
+                            </label>
+                            <input
+                              type="text"
+                              name="train_label_field"
+                              placeholder="label"
+                              className="w-full h-9 bg-surface border border-border-base px-3 text-xs font-mono text-foreground focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary rounded-[8px] placeholder:text-secondary/50"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-sans text-xs text-secondary">
+                          Upload a single-file PyTorch script implementing <code className="font-mono text-foreground">build_model</code> and <code className="font-mono text-foreground">train_shard</code>.
+                        </span>
+                        <a
+                          href="http://127.0.0.1:8000/api/v1/training/starter_model.py"
+                          download="model.py"
+                          className="px-2.5 py-1 text-[11px] font-mono bg-surface border border-border-base hover:border-primary text-primary rounded-[6px] inline-flex items-center gap-1.5 transition-colors shrink-0"
+                        >
+                          <span className="material-symbols-outlined text-[14px]">download</span>
+                          Download Starter model.py
+                        </a>
+                      </div>
+
+                      <div
+                        onClick={() => modelFileInputRef.current?.click()}
+                        className="border border-dashed border-border-base hover:border-primary/60 bg-surface hover:bg-surface-container/50 transition-all rounded-[10px] px-3.5 py-2.5 cursor-pointer flex items-center justify-between gap-3"
+                      >
+                        <input
+                          ref={modelFileInputRef}
+                          type="file"
+                          accept=".py"
+                          onChange={(e) => {
+                            setCustomModelFile(e.target.files?.[0] || null);
+                            setUploadError(null);
+                          }}
+                          className="hidden"
+                        />
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span className="material-symbols-outlined text-[18px] text-primary shrink-0">code</span>
+                          <span className="font-mono text-xs text-foreground truncate">
+                            {customModelFile ? customModelFile.name : "Select custom model.py script"}
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-mono text-secondary shrink-0">
+                          {customModelFile ? `${(customModelFile.size / 1024).toFixed(1)} KB` : ".PY"}
+                        </span>
+                      </div>
+
+                      <p className="text-[11px] font-mono text-secondary">
+                        AST-sandboxed execution. Requires Private Pool or an Access Password.
+                      </p>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
+                    <div className="p-2.5 rounded-[8px] bg-surface border border-border-base/70">
+                      <label className="micro-label text-secondary text-[10px] block mb-1">Rounds</label>
+                      <input
+                        type="number"
+                        name="train_rounds"
+                        defaultValue={5}
+                        min={1}
+                        max={50}
+                        className="w-full h-8 bg-surface-container border border-border-base px-2.5 text-xs font-mono text-foreground focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary rounded-[6px]"
+                      />
+                    </div>
+                    <div className="p-2.5 rounded-[8px] bg-surface border border-border-base/70">
+                      <label className="micro-label text-secondary text-[10px] block mb-1">Epochs</label>
+                      <input
+                        type="number"
+                        name="train_local_epochs"
+                        defaultValue={2}
+                        min={1}
+                        max={20}
+                        className="w-full h-8 bg-surface-container border border-border-base px-2.5 text-xs font-mono text-foreground focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary rounded-[6px]"
+                      />
+                    </div>
+                    <div className="p-2.5 rounded-[8px] bg-surface border border-border-base/70">
+                      <label className="micro-label text-secondary text-[10px] block mb-1">Batch Size</label>
+                      <input
+                        type="number"
+                        name="train_batch_size"
+                        defaultValue={32}
+                        min={4}
+                        max={256}
+                        className="w-full h-8 bg-surface-container border border-border-base px-2.5 text-xs font-mono text-foreground focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary rounded-[6px]"
+                      />
+                    </div>
+                    <div className="p-2.5 rounded-[8px] bg-surface border border-border-base/70">
+                      <label className="micro-label text-secondary text-[10px] block mb-1">Learning Rate</label>
+                      <input
+                        type="number"
+                        name="train_learning_rate"
+                        defaultValue={0.001}
+                        step={0.0001}
+                        min={0.00001}
+                        className="w-full h-8 bg-surface-container border border-border-base px-2.5 text-xs font-mono text-foreground focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary rounded-[6px]"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Styled File Upload Dropzone */}
               <div>
                 <label className="micro-label text-secondary block mb-1.5">
-                  {selectedJobType === "text_cleaning"
-                    ? "Payload Corpus (.JSONL, .NDJSON, .TXT, or .ZIP)"
-                    : "Payload Dataset (.CSV or .ZIP)"}
+                  {selectedJobType === "model_training"
+                    ? "Training Dataset (.CSV, .JSONL, .TXT, or Labeled .ZIP)"
+                    : selectedJobType === "text_cleaning"
+                      ? "Payload Corpus (.JSONL, .NDJSON, .TXT, or .ZIP)"
+                      : "Payload Dataset (.CSV or .ZIP)"}
                 </label>
                 <div 
                   onClick={() => fileInputRef.current?.click()}
@@ -506,7 +808,17 @@ export default function OrchestratorDashboard() {
                       setSelectedFile(file);
                       if (file) {
                         const lower = file.name.toLowerCase();
-                        if (lower.endsWith(".jsonl") || lower.endsWith(".ndjson") || lower.endsWith(".txt")) {
+                        if (selectedJobType === "model_training") {
+                          if (trainingMode === "preset") {
+                            if (lower.endsWith(".csv") && (selectedPreset === "text_classifier" || selectedPreset === "image_classifier")) {
+                              setSelectedPreset("tabular_classifier");
+                            } else if ((lower.endsWith(".jsonl") || lower.endsWith(".ndjson") || lower.endsWith(".txt")) && selectedPreset !== "text_classifier") {
+                              setSelectedPreset("text_classifier");
+                            } else if (lower.endsWith(".zip") && selectedPreset !== "image_classifier") {
+                              setSelectedPreset("image_classifier");
+                            }
+                          }
+                        } else if (lower.endsWith(".jsonl") || lower.endsWith(".ndjson") || lower.endsWith(".txt")) {
                           setSelectedJobType("text_cleaning");
                         } else if (lower.endsWith(".csv")) {
                           setSelectedJobType("csv_cleaning");

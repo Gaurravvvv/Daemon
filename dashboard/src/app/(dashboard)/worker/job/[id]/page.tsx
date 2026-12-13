@@ -91,6 +91,19 @@ export default function WorkerJobDetails({ params }: { params: Promise<{ id: str
   }, []);
 
   const poolId = job?.pool_id || "public_pool";
+  const isTrainingJob = [
+    "model_training",
+    "training",
+    "train",
+    "ml_training",
+    "nn_training",
+    "fedavg",
+    "pytorch",
+  ].includes((job?.job_type || "").toLowerCase());
+  const dockerImage = isTrainingJob ? "daemon-worker-train" : "daemon-worker";
+  const dockerBuildCmd = isTrainingJob
+    ? "docker build -f worker/Dockerfile.train -t daemon-worker-train ./worker"
+    : "docker build -t daemon-worker ./worker";
   const resolvedMasterIp =
     networkInfo?.master_ip && networkInfo.master_ip !== "host.docker.internal"
       ? networkInfo.master_ip
@@ -98,8 +111,8 @@ export default function WorkerJobDetails({ params }: { params: Promise<{ id: str
   const nativeCommand = `start_worker.bat`;
   const dockerCommand =
     dockerTarget === "remote" && resolvedMasterIp
-      ? `docker run --rm -it --gpus all -e ORCHESTRATOR_URL="http://${resolvedMasterIp}:8000" -e RABBITMQ_URL="amqp://guest:guest@${resolvedMasterIp}:5672/" -e MINIO_URL="http://${resolvedMasterIp}:9090" -e POOL_ID="${poolId}" daemon-worker`
-      : `docker run --rm -it --gpus all --add-host=host.docker.internal:host-gateway -e POOL_ID="${poolId}" daemon-worker`;
+      ? `docker run --rm -it --gpus all -e ORCHESTRATOR_URL="http://${resolvedMasterIp}:8000" -e RABBITMQ_URL="amqp://guest:guest@${resolvedMasterIp}:5672/" -e MINIO_URL="http://${resolvedMasterIp}:9090" -e POOL_ID="${poolId}" ${dockerImage}`
+      : `docker run --rm -it --gpus all --add-host=host.docker.internal:host-gateway -e POOL_ID="${poolId}" ${dockerImage}`;
 
   const copyCommand = () => {
     navigator.clipboard.writeText(attachMode === "script" ? nativeCommand : dockerCommand);
@@ -121,6 +134,22 @@ export default function WorkerJobDetails({ params }: { params: Promise<{ id: str
       case "tabular":
       case "data_cleaning":
         return "CSV Dataset Cleaning";
+      case "text_cleaning":
+      case "text":
+      case "jsonl":
+      case "ndjson":
+      case "unstructured":
+      case "corpus":
+      case "llm_prep":
+        return "Text / JSONL Cleaning";
+      case "model_training":
+      case "training":
+      case "train":
+      case "ml_training":
+      case "nn_training":
+      case "fedavg":
+      case "pytorch":
+        return "Distributed Model Training";
       case "math":
       case "matrix":
         return "Matrix Compute";
@@ -311,9 +340,14 @@ export default function WorkerJobDetails({ params }: { params: Promise<{ id: str
               <div className="p-3 bg-surface-container border border-border-base rounded-[8px] font-mono text-[11px] text-primary break-all select-all overflow-x-auto">
                 {dockerCommand}
               </div>
+              {isTrainingJob && (
+                <p className="text-[11px] font-mono text-amber-400 bg-amber-400/5 border border-amber-400/30 rounded-[8px] px-3 py-2">
+                  Distributed Model Training uses <span className="font-bold">daemon-worker-train</span> (isolated PyTorch + CUDA runtime from <code className="text-foreground">worker/Dockerfile.train</code>) instead of the base <code className="text-foreground">daemon-worker</code> image.
+                </p>
+              )}
               <p className="text-[11px] text-secondary">
                 First time on a machine? Build the image once from the repo root:{" "}
-                <code className="text-primary font-bold">docker build -t daemon-worker ./worker</code>. To run on CPU-only machines, remove <code className="text-primary font-bold">--gpus all</code>.
+                <code className="text-primary font-bold">{dockerBuildCmd}</code>. To run on CPU-only machines (Hybrid mode), remove <code className="text-primary font-bold">--gpus all</code>.
               </p>
             </div>
           )}
