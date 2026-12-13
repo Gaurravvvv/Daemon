@@ -1,28 +1,53 @@
-import os
-from motor.motor_asyncio import AsyncIOMotorClient
 import logging
+from motor.motor_asyncio import AsyncIOMotorClient
+
+from core.config import get_settings
 
 logger = logging.getLogger(__name__)
+
 
 class MongoDB:
     client: AsyncIOMotorClient = None
     db = None
 
+
 db = MongoDB()
+
+
+async def ensure_indexes() -> None:
+    """Create production MongoDB indexes including BSON Date TTL retention on job_events."""
+    if db.db is None:
+        return
+    settings = get_settings()
+    await db.db.jobs.create_index("job_id", unique=True)
+    await db.db.workers.create_index("worker_id", unique=True)
+    await db.db.job_events.create_index([("job_id", 1), ("timestamp", 1)])
+    await db.db.job_events.create_index("created_at_dt", expireAfterSeconds=settings.event_ttl_seconds)
+
 
 async def connect_to_mongo():
     logger.info("Connecting to MongoDB...")
-    mongo_uri = os.environ.get("MONGO_URI", "mongodb://localhost:27017")
+    settings = get_settings()
+    mongo_uri = settings.effective_mongo_uri
     db.client = AsyncIOMotorClient(
         mongo_uri,
         serverSelectionTimeoutMS=3000,
         connectTimeoutMS=3000,
     )
-    db.db = db.client.daemon_grid
+    db.db = db.client[settings.mongo_db_name]
+    try:
+        await ensure_indexes()
+    except Exception as exc:
+        if settings.is_production:
+            raise
+        logger.warning(f"Could not verify MongoDB indexes on startup ({exc}); continuing in development mode.")
     logger.info("Successfully connected to MongoDB.")
+
 
 async def close_mongo_connection():
     logger.info("Closing MongoDB connection...")
     if db.client:
         db.client.close()
+        db.client = None
+        db.db = None
     logger.info("MongoDB connection closed.")

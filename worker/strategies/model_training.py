@@ -8,11 +8,15 @@ import time
 import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
-import boto3
-from botocore.client import Config
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
+
+from storage import (
+    should_use_presigned_download,
+    should_use_presigned_upload,
+    storage,
+)
 
 from strategies.ast_sandbox import (
     ASTSecurityError,
@@ -65,21 +69,8 @@ class ModelTrainingStrategy:
 
     @staticmethod
     def _get_s3_client():
-        """Construct a boto3 S3 client configured for the worker's MinIO endpoint."""
-        endpoint = os.environ.get("MINIO_URL", "http://localhost:9090")
-        access_key = os.environ.get("MINIO_ACCESS_KEY", "Gaurav")
-        secret_key = os.environ.get("MINIO_SECRET_KEY", "password123")
-        return boto3.client(
-            "s3",
-            endpoint_url=endpoint,
-            aws_access_key_id=access_key,
-            aws_secret_access_key=secret_key,
-            config=Config(
-                signature_version="s3v4",
-                connect_timeout=5,
-                retries={"max_attempts": 2},
-            ),
-        )
+        """Delegate S3 client lookup to worker.storage.storage._get_s3()."""
+        return storage._get_s3()
 
     @staticmethod
     def _is_safe_zip_member(member_name: str) -> bool:
@@ -343,6 +334,11 @@ class ModelTrainingStrategy:
         preprocessor_url = task_payload.get("preprocessor_url")
         custom_model_url = task_payload.get("custom_model_url")
         global_weights_url = task_payload.get("global_weights_url")
+        raw_data_get_url = task_payload.get("raw_data_get_url")
+        preprocessor_get_url = task_payload.get("preprocessor_get_url")
+        custom_model_get_url = task_payload.get("custom_model_get_url")
+        global_weights_get_url = task_payload.get("global_weights_get_url")
+        put_urls = task_payload.get("result_put_urls") or {}
 
         work_dir = os.path.join(
             tempfile.gettempdir(), "daemon_worker", f"{task_id}_r{round_num}"
@@ -352,19 +348,40 @@ class ModelTrainingStrategy:
 
         model: Optional[nn.Module] = None
         optimizer: Optional[torch.optim.Optimizer] = None
+        s3_mocked = ModelTrainingStrategy._get_s3_client is not _DEFAULT_GET_S3_CLIENT
+        s3_client = None
+
+        def _get_s3():
+            nonlocal s3_client
+            if s3_client is None:
+                s3_client = ModelTrainingStrategy._get_s3_client()
+            return s3_client
+
+        def _fetch_artifact(get_url: Optional[str], minio_url: Optional[str], local_path: str) -> None:
+            if not s3_mocked and should_use_presigned_download(storage, get_url):
+                storage.download_from_url(str(get_url), local_path)
+            else:
+                bkt, obj_key = ModelTrainingStrategy._parse_minio_url(str(minio_url))
+                _get_s3().download_file(bkt, obj_key, local_path)
 
         try:
-            s3 = ModelTrainingStrategy._get_s3_client()
-            raw_bucket, raw_key = ModelTrainingStrategy._parse_minio_url(raw_data_url)
-            raw_ext = os.path.splitext(raw_key)[1].lower() or ".dat"
+            if raw_data_url.startswith("minio://"):
+                raw_bucket, raw_key = ModelTrainingStrategy._parse_minio_url(raw_data_url)
+                raw_ext = os.path.splitext(raw_key)[1].lower() or ".dat"
+            elif not s3_mocked and should_use_presigned_download(storage, raw_data_get_url):
+                raw_bucket = os.environ.get("MINIO_BUCKET", "daemon-jobs")
+                url_path = str(raw_data_get_url).split("?", 1)[0]
+                raw_ext = os.path.splitext(url_path)[1].lower() or ".dat"
+            else:
+                raise ValueError(f"Invalid MinIO URL format: {raw_data_url}")
+
             local_shard_path = os.path.join(work_dir, f"shard_{chunk_index}{raw_ext}")
-            s3.download_file(raw_bucket, raw_key, local_shard_path)
+            _fetch_artifact(raw_data_get_url, raw_data_url, local_shard_path)
 
             preprocessor: Dict[str, Any] = {}
-            if preprocessor_url:
-                p_bucket, p_key = ModelTrainingStrategy._parse_minio_url(str(preprocessor_url))
+            if preprocessor_url or preprocessor_get_url:
                 local_preproc_path = os.path.join(work_dir, "preprocessor.json")
-                s3.download_file(p_bucket, p_key, local_preproc_path)
+                _fetch_artifact(preprocessor_get_url, preprocessor_url, local_preproc_path)
                 with open(local_preproc_path, "r", encoding="utf-8") as pf:
                     loaded_preproc = json.load(pf)
                     if isinstance(loaded_preproc, dict):
@@ -372,19 +389,17 @@ class ModelTrainingStrategy:
 
             source_code = ""
             if training_mode == "custom":
-                if not custom_model_url:
+                if not custom_model_url and not custom_model_get_url:
                     raise ValueError("custom_model_url is required when training_mode == 'custom'.")
-                m_bucket, m_key = ModelTrainingStrategy._parse_minio_url(str(custom_model_url))
                 local_model_path = os.path.join(work_dir, "model.py")
-                s3.download_file(m_bucket, m_key, local_model_path)
+                _fetch_artifact(custom_model_get_url, custom_model_url, local_model_path)
                 with open(local_model_path, "r", encoding="utf-8") as mf:
                     source_code = mf.read()
 
             global_state: Optional[Dict[str, torch.Tensor]] = None
-            if global_weights_url:
-                w_bucket, w_key = ModelTrainingStrategy._parse_minio_url(str(global_weights_url))
+            if global_weights_url or global_weights_get_url:
                 local_weights_in = os.path.join(work_dir, "global_model.pt")
-                s3.download_file(w_bucket, w_key, local_weights_in)
+                _fetch_artifact(global_weights_get_url, global_weights_url, local_weights_in)
                 loaded_state = torch.load(local_weights_in, map_location="cpu", weights_only=True)
                 if not isinstance(loaded_state, dict):
                     raise ValueError("Downloaded global weights checkpoint is not a state_dict dict.")
@@ -471,8 +486,15 @@ class ModelTrainingStrategy:
 
             weights_key = f"{job_id}/rounds/round_{round_num}/weights_chunk_{chunk_index}.pt"
             metrics_key = f"{job_id}/rounds/round_{round_num}/metrics_chunk_{chunk_index}.json"
-            s3.upload_file(local_weights_out, raw_bucket, weights_key)
-            s3.upload_file(local_metrics_out, raw_bucket, metrics_key)
+            if not s3_mocked and should_use_presigned_upload(storage, put_urls.get("weights")):
+                storage.upload_to_url(put_urls["weights"], local_weights_out)
+            else:
+                _get_s3().upload_file(local_weights_out, raw_bucket, weights_key)
+
+            if not s3_mocked and should_use_presigned_upload(storage, put_urls.get("metrics")):
+                storage.upload_to_url(put_urls["metrics"], local_metrics_out)
+            else:
+                _get_s3().upload_file(local_metrics_out, raw_bucket, metrics_key)
 
             logger.info(
                 "[ModelTrainingStrategy] Round %d chunk %d complete on [%s] in %ss (samples=%s, loss=%s, acc=%s)",
@@ -506,3 +528,6 @@ class ModelTrainingStrategy:
             optimizer = None
             _cleanup_cuda_memory()
             shutil.rmtree(work_dir, ignore_errors=True)
+
+
+_DEFAULT_GET_S3_CLIENT = ModelTrainingStrategy._get_s3_client

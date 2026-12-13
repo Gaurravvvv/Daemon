@@ -11,7 +11,7 @@ import uuid
 import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
-from services.storage import storage
+from services.storage import attach_presigned_urls, storage
 
 logger = logging.getLogger(__name__)
 
@@ -898,26 +898,29 @@ class TrainingSplitter:
                 }
             )
             tasks.append(
-                {
-                    "job_id": job_id,
-                    "task_id": f"{job_id}-r1-task-{uuid.uuid4().hex[:6]}",
-                    "job_type": "model_training",
-                    "raw_data_url": shard_url,
-                    "chunk_index": chunk_idx,
-                    "total_chunks": total_chunks,
-                    "shards_per_round": shards_per_round,
-                    "round": 1,
-                    "total_rounds": rounds,
-                    "compute_mode": compute_mode,
-                    "retry_count": 0,
-                    "rules": merged_rules,
-                    "training_mode": training_mode,
-                    "preset": effective_preset,
-                    "preprocessor_url": preprocessor_url,
-                    "custom_model_url": custom_model_url,
-                    "global_weights_url": None,
-                    "sample_count": sample_count,
-                }
+                attach_presigned_urls(
+                    {
+                        "job_id": job_id,
+                        "task_id": f"{job_id}-r1-task-{uuid.uuid4().hex[:6]}",
+                        "job_type": "model_training",
+                        "raw_data_url": shard_url,
+                        "chunk_index": chunk_idx,
+                        "total_chunks": total_chunks,
+                        "shards_per_round": shards_per_round,
+                        "round": 1,
+                        "total_rounds": rounds,
+                        "compute_mode": compute_mode,
+                        "retry_count": 0,
+                        "rules": merged_rules,
+                        "training_mode": training_mode,
+                        "preset": effective_preset,
+                        "preprocessor_url": preprocessor_url,
+                        "custom_model_url": custom_model_url,
+                        "global_weights_url": None,
+                        "sample_count": sample_count,
+                    },
+                    storage,
+                )
             )
 
         logger.info(

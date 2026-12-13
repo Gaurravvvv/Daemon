@@ -1,10 +1,15 @@
 import importlib.util
+import logging
 import os
 import sys
-import logging
+import tempfile
 import threading
 import time
+from typing import Dict, Optional
+
+import pika
 import requests
+
 from consumer import TaskConsumer
 
 # Setup simple console logging
@@ -92,15 +97,31 @@ def probe_gpu() -> dict:
         return {"has_gpu": False, "reason": f"CUDA compute test failed: {e}"}
 
 
+def _worker_headers() -> Optional[Dict[str, str]]:
+    token = (os.environ.get("WORKER_AUTH_TOKEN") or "").strip()
+    return {"X-Worker-Token": token} if token else None
+
+
 def start_heartbeat_thread(orchestrator_url: str, worker_id: str, pool_id: str, interval: int = 5):
     """Background sliding-window heartbeat daemon (5s cadence, 15s server TTL)."""
+    alive_path = os.path.join(tempfile.gettempdir(), "daemon_worker_alive")
+
     def _heartbeat_loop():
         while True:
             try:
+                headers = _worker_headers()
+                post_kwargs = {"timeout": 3}
+                if headers:
+                    post_kwargs["headers"] = headers
                 requests.post(
                     f"{orchestrator_url}/api/v1/workers/{worker_id}/heartbeat?pool_id={pool_id}",
-                    timeout=3
+                    **post_kwargs,
                 )
+            except Exception:
+                pass
+            try:
+                with open(alive_path, "w"):
+                    pass
             except Exception:
                 pass
             time.sleep(interval)
@@ -129,13 +150,10 @@ def main():
     else:
         logger.info(f"CPU MODE — No GPU detected ({gpu_info.get('reason', 'no CUDA device')})")
     
-    # Initialize and start consuming tasks
+    # Initialize consumer and register worker with Orchestrator before entering AMQP loop
     consumer = TaskConsumer(pool_id=pool_id, orchestrator_url=orchestrator_url, gpu_info=gpu_info)
-    consumer.connect(rabbitmq_url=rabbitmq_url)
-    
     logger.info(f"Worker ID: {consumer.worker_id}")
-    
-    # Register worker with Orchestrator
+
     try:
         capabilities = ["math", "crypto", "csv_cleaning", "text_cleaning"]
         if importlib.util.find_spec("torch") is not None:
@@ -144,7 +162,7 @@ def main():
             capabilities.extend(["image", "gpu"])
         else:
             capabilities.append("image")
-            
+
         reg_payload = {
             "worker_id": consumer.worker_id,
             "pool_id": pool_id,
@@ -156,24 +174,60 @@ def main():
                 "platform": sys.platform
             }
         }
-        reg_res = requests.post(f"{orchestrator_url}/api/v1/workers/register", json=reg_payload, timeout=5)
+        headers = _worker_headers()
+        reg_kwargs = {"json": reg_payload, "timeout": 5}
+        if headers:
+            reg_kwargs["headers"] = headers
+        reg_res = requests.post(f"{orchestrator_url}/api/v1/workers/register", **reg_kwargs)
         if reg_res.ok:
             heartbeat_interval = reg_res.json().get("heartbeat_interval", 5)
             logger.info(f"Successfully registered node {consumer.worker_id} with Orchestrator.")
-            # Start background lease renewal
             start_heartbeat_thread(orchestrator_url, consumer.worker_id, pool_id, interval=heartbeat_interval)
+        else:
+            start_heartbeat_thread(orchestrator_url, consumer.worker_id, pool_id, interval=5)
     except Exception as e:
         logger.warning(f"Could not register worker with Orchestrator: {e}")
         # Start heartbeat anyway to recover if orchestrator boots shortly after
         start_heartbeat_thread(orchestrator_url, consumer.worker_id, pool_id, interval=5)
 
-    try:
-        consumer.start_listening()
-    except KeyboardInterrupt:
-        logger.info("Worker shutting down gracefully...")
-        if consumer.connection:
-            consumer.connection.close()
-        sys.exit(0)
+    backoff = 1
+    while True:
+        attempt_started = time.monotonic()
+        try:
+            consumer.connect(rabbitmq_url=rabbitmq_url)
+            consumer.start_listening()
+            backoff = 1
+        except KeyboardInterrupt:
+            logger.info("Worker shutting down gracefully...")
+            if consumer.connection:
+                try:
+                    consumer.connection.close()
+                except Exception:
+                    pass
+            sys.exit(0)
+        except (
+            pika.exceptions.AMQPConnectionError,
+            pika.exceptions.StreamLostError,
+            ConnectionError,
+            OSError,
+        ) as conn_err:
+            uptime = time.monotonic() - attempt_started
+            if uptime > 30:
+                backoff = 1
+            logger.warning(f"RabbitMQ connection lost ({conn_err}). Reconnecting in {backoff}s...")
+            if consumer.connection:
+                try:
+                    consumer.connection.close()
+                except Exception:
+                    pass
+                consumer.connection = None
+                consumer.channel = None
+            try:
+                time.sleep(backoff)
+            except KeyboardInterrupt:
+                logger.info("Worker shutting down gracefully...")
+                sys.exit(0)
+            backoff = min(30, backoff * 2)
 
 if __name__ == "__main__":
     main()

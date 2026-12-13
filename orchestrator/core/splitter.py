@@ -1,6 +1,9 @@
 import uuid
 from typing import List
 
+from services.storage import attach_presigned_urls, storage
+
+
 class TaskSplitter:
     @staticmethod
     def partition_job(job_id: str, raw_data_url: str, job_type: str, parameters: dict, split_count: int, compute_mode: str = "any") -> List[dict]:
@@ -22,6 +25,6 @@ class TaskSplitter:
                 "retry_count": 0,
                 "parameters": parameters
             }
-            tasks.append(task)
+            tasks.append(attach_presigned_urls(task, storage))
             
         return tasks

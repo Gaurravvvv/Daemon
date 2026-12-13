@@ -2,7 +2,7 @@ import os
 import uuid
 import logging
 from typing import List, Dict, Any
-from services.storage import storage
+from services.storage import attach_presigned_urls, storage, upload_from_path_or_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -74,21 +74,30 @@ class CSVSplitter:
                 if len(current_chunk_rows) >= rows_per_chunk or (row_idx + 1 == total_data_rows):
                     chunk_filename = f"chunk_{current_chunk_idx}.csv"
                     chunk_local_path = os.path.join(temp_dir, f"{job_id}_{chunk_filename}")
-
-                    # Write chunk file: header + rows
-                    with open(chunk_local_path, "w", encoding="utf-8", newline="") as chunk_f:
-                        chunk_f.write(header_line)
-                        chunk_f.writelines(current_chunk_rows)
-
-                    # Upload chunk directly to MinIO
                     object_key = f"{job_id}/chunks/{chunk_filename}"
-                    with open(chunk_local_path, "rb") as cf:
-                        chunk_bytes = cf.read()
-                    
-                    minio_url = storage.upload_bytes(chunk_bytes, object_key, content_type="text/csv")
+
+                    try:
+                        # Write chunk file: header + rows
+                        with open(chunk_local_path, "w", encoding="utf-8", newline="") as chunk_f:
+                            chunk_f.write(header_line)
+                            chunk_f.writelines(current_chunk_rows)
+
+                        # Stream chunk file directly to MinIO without buffering in RAM
+                        minio_url = upload_from_path_or_bytes(
+                            storage,
+                            chunk_local_path,
+                            object_key,
+                            content_type="text/csv",
+                        )
+                    finally:
+                        if os.path.exists(chunk_local_path):
+                            try:
+                                os.remove(chunk_local_path)
+                            except Exception:
+                                pass
 
                     task_id = f"{job_id}-task-{uuid.uuid4().hex[:6]}"
-                    task_manifest = {
+                    task_manifest = attach_presigned_urls({
                         "job_id": job_id,
                         "task_id": task_id,
                         "job_type": "csv_cleaning",
@@ -99,14 +108,8 @@ class CSVSplitter:
                         "compute_mode": "any",
                         "retry_count": 0,
                         "rules": rules
-                    }
+                    }, storage)
                     tasks.append(task_manifest)
-
-                    # Clean local chunk temp file
-                    try:
-                        os.remove(chunk_local_path)
-                    except Exception:
-                        pass
 
                     current_chunk_idx += 1
                     current_chunk_rows = []

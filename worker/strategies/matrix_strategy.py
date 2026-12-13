@@ -1,12 +1,13 @@
 import logging
 import os
+import posixpath
 import zipfile
 import tempfile
 import json
 import time
 import shutil
 import numpy as np
-from storage import storage
+from storage import should_use_presigned_download, should_use_presigned_upload, storage
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +23,28 @@ if os.environ.get("FORCE_CPU", "").lower() not in ("1", "true", "yes"):
         pass
 
 
+def _is_safe_zip_member(member_name: str) -> bool:
+    """Return True iff an archive entry path is relative and free of traversal."""
+    if not member_name or not isinstance(member_name, str):
+        return False
+    if "\x00" in member_name:
+        return False
+    normalized = member_name.replace("\\", "/")
+    if normalized.startswith("/"):
+        return False
+    raw_parts = normalized.split("/")
+    if ":" in raw_parts[0]:
+        return False
+    if any(part == ".." for part in raw_parts):
+        return False
+    norm_path = posixpath.normpath(normalized)
+    if norm_path.startswith("/") or norm_path == ".." or norm_path.startswith("../"):
+        return False
+    if ".." in norm_path.split("/"):
+        return False
+    return True
+
+
 class MatrixMultiplicationStrategy:
     """
     High-Performance Distributed Block Matrix Multiplication Strategy.
@@ -35,34 +58,43 @@ class MatrixMultiplicationStrategy:
         job_id = task_payload.get("job_id", "unknown")
         chunk_index = task_payload.get("chunk_index", 0)
         raw_data_url = task_payload.get("raw_data_url", "")
+        raw_data_get_url = task_payload.get("raw_data_get_url")
+        put_urls = task_payload.get("result_put_urls") or {}
         compute_mode = task_payload.get("compute_mode", "any")
 
         logger.info(f"[MatrixStrategy] Starting execution for task {task_id} (chunk: {chunk_index}, mode: {compute_mode})")
 
-        # 1. Parse MinIO URL
-        if not raw_data_url.startswith("minio://"):
+        use_presigned_in = should_use_presigned_download(storage, raw_data_get_url)
+        bucket = os.environ.get("MINIO_BUCKET", "daemon-jobs")
+        object_name = ""
+        if raw_data_url and str(raw_data_url).startswith("minio://"):
+            parts = str(raw_data_url).replace("minio://", "").split("/", 1)
+            bucket = parts[0]
+            object_name = parts[1]
+        elif not use_presigned_in:
             raise ValueError(f"Invalid raw_data_url format: {raw_data_url}")
-
-        parts = raw_data_url.replace("minio://", "").split("/", 1)
-        bucket = parts[0]
-        object_name = parts[1]
 
         # 2. Download ZIP payload
         temp_dir = os.path.join(tempfile.gettempdir(), "daemon_worker")
         os.makedirs(temp_dir, exist_ok=True)
-        local_zip_path = os.path.join(temp_dir, f"{job_id}_math_payload.zip")
-
-        downloaded = storage.download_data(bucket, object_name, local_zip_path)
-        if not downloaded:
-            raise Exception("Failed to download math payload from MinIO")
-
-        # 3. Extract the target matrix partition
+        local_zip_path = os.path.join(temp_dir, f"{task_id}_payload.zip")
         extract_dir = os.path.join(temp_dir, f"{task_id}_extract")
         os.makedirs(extract_dir, exist_ok=True)
 
         try:
+            if use_presigned_in:
+                downloaded = storage.download_from_url(raw_data_get_url, local_zip_path)
+            else:
+                downloaded = storage.download_data(bucket, object_name, local_zip_path)
+            if not downloaded:
+                raise Exception("Failed to download math payload from MinIO")
+
             target_file = None
             with zipfile.ZipFile(local_zip_path, 'r') as zf:
+                for member in zf.namelist():
+                    if not _is_safe_zip_member(member):
+                        raise ValueError(f"Unsafe ZIP path detected: {member}")
+
                 json_files = [
                     f for f in zf.namelist()
                     if not f.endswith('/') and f.lower().endswith('.json')
@@ -134,13 +166,17 @@ class MatrixMultiplicationStrategy:
                 "result_matrix_slice": c_slice.tolist()
             }
 
-            # 7. Upload result JSON to MinIO
+            # 7. Upload result JSON to MinIO (or presigned PUT URL)
             result_path = os.path.join(extract_dir, f"{task_id}_matrix_result.json")
             with open(result_path, 'w') as f:
                 json.dump(result_payload, f)
 
             result_object = f"{job_id}/results/{task_id}_matrix_block_{chunk_index}.json"
-            uploaded_url = storage.upload_result(bucket, result_path, result_object)
+            if should_use_presigned_upload(storage, put_urls.get("result")):
+                storage.upload_to_url(put_urls["result"], result_path)
+                uploaded_url = f"minio://{bucket}/{result_object}"
+            else:
+                uploaded_url = storage.upload_result(bucket, result_path, result_object)
             logger.info(f"[MatrixStrategy] Uploaded result to {uploaded_url} in {elapsed_seconds}s on [{device_used}]")
 
             return {
@@ -152,4 +188,9 @@ class MatrixMultiplicationStrategy:
                 "frobenius_norm": frobenius_norm
             }
         finally:
+            if os.path.exists(local_zip_path):
+                try:
+                    os.remove(local_zip_path)
+                except Exception:
+                    pass
             shutil.rmtree(extract_dir, ignore_errors=True)

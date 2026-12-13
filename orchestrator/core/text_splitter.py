@@ -7,7 +7,7 @@ import uuid
 import zipfile
 from typing import Any, Dict, Iterable, Iterator, List, Optional
 
-from services.storage import storage
+from services.storage import attach_presigned_urls, storage, upload_from_path_or_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -222,13 +222,18 @@ class TextSplitter:
         """Write a chunk JSONL temporarily, upload to MinIO, clean up local file, and build manifest."""
         chunk_filename = f"chunk_{chunk_idx}.jsonl"
         chunk_local_path = os.path.join(temp_dir, f"{job_id}_{chunk_filename}")
+        object_key = f"{job_id}/chunks/{chunk_filename}"
 
         try:
             with open(chunk_local_path, "w", encoding="utf-8", newline="\n") as chunk_f:
                 for doc in chunk_docs:
                     chunk_f.write(json.dumps(doc, ensure_ascii=False) + "\n")
-            with open(chunk_local_path, "rb") as cf:
-                chunk_bytes = cf.read()
+            minio_url = upload_from_path_or_bytes(
+                storage,
+                chunk_local_path,
+                object_key,
+                content_type="application/x-ndjson",
+            )
         finally:
             try:
                 if os.path.exists(chunk_local_path):
@@ -236,14 +241,7 @@ class TextSplitter:
             except Exception:
                 pass
 
-        object_key = f"{job_id}/chunks/{chunk_filename}"
-        minio_url = storage.upload_bytes(
-            chunk_bytes,
-            object_key,
-            content_type="application/x-ndjson",
-        )
-
-        return {
+        return attach_presigned_urls({
             "job_id": job_id,
             "task_id": f"{job_id}-task-{uuid.uuid4().hex[:6]}",
             "job_type": "text_cleaning",
@@ -254,7 +252,7 @@ class TextSplitter:
             "compute_mode": compute_mode,
             "retry_count": 0,
             "rules": rules,
-        }
+        }, storage)
 
     @staticmethod
     def partition_text(

@@ -4,6 +4,7 @@ import React, { useState, useEffect, useRef, use } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { StyledSelect } from "@/components/styled-select";
+import { apiFetch, buildDownloadUrl } from "@/lib/api";
 
 interface EventLog {
   timestamp: string;
@@ -42,8 +43,9 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
   const handleHalt = async () => {
     if (!job) return;
     try {
-      await fetch(`http://127.0.0.1:8000/api/v1/jobs/${resolvedParams.id}/halt`, {
+      await apiFetch(`/api/v1/jobs/${resolvedParams.id}/halt`, {
         method: "PUT",
+        jobId: resolvedParams.id,
       });
       setJob({ ...job, status: "halted" });
     } catch (e) {
@@ -55,7 +57,9 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
   useEffect(() => {
     const fetchJob = async () => {
       try {
-        const res = await fetch(`http://127.0.0.1:8000/api/v1/jobs/${resolvedParams.id}`);
+        const res = await apiFetch(`/api/v1/jobs/${resolvedParams.id}`, {
+          jobId: resolvedParams.id,
+        });
         if (!res.ok) {
            if (res.status === 404) router.push("/orchestrator");
            return;
@@ -73,9 +77,9 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
     const fetchEvents = async () => {
       try {
         const url = lastTimestampRef.current
-          ? `http://127.0.0.1:8000/api/v1/jobs/${resolvedParams.id}/events?after=${encodeURIComponent(lastTimestampRef.current)}`
-          : `http://127.0.0.1:8000/api/v1/jobs/${resolvedParams.id}/events`;
-        const res = await fetch(url);
+          ? `/api/v1/jobs/${resolvedParams.id}/events?after=${encodeURIComponent(lastTimestampRef.current)}`
+          : `/api/v1/jobs/${resolvedParams.id}/events`;
+        const res = await apiFetch(url, { jobId: resolvedParams.id });
         if (!res.ok) return;
         const data = await res.json();
         const newEvents: EventLog[] = data.events || [];
@@ -129,7 +133,7 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
     ) {
       hasFetchedPreviewRef.current = true;
       let cancelled = false;
-      fetch(`http://127.0.0.1:8000/api/v1/jobs/${resolvedParams.id}/preview`)
+      apiFetch(`/api/v1/jobs/${resolvedParams.id}/preview`, { jobId: resolvedParams.id })
         .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
           if (!cancelled && data && Array.isArray(data.preview_samples)) {
@@ -332,7 +336,7 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
             {job.status === "completed" && (
               <div className="flex flex-wrap items-center gap-2">
                 <a
-                  href={`http://127.0.0.1:8000/api/v1/jobs/${resolvedParams.id}/report.json`}
+                  href={buildDownloadUrl(resolvedParams.id, "report.json")}
                   download={`${resolvedParams.id}_execution_report.json`}
                   className="btn-interactive px-3 py-1.5 bg-surface border border-border-base hover:border-primary text-foreground text-xs micro-label font-bold rounded-[8px] inline-flex items-center gap-1.5 shadow-sm"
                 >
@@ -340,7 +344,7 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
                   Download JSON
                 </a>
                 <a
-                  href={`http://127.0.0.1:8000/api/v1/jobs/${resolvedParams.id}/download`}
+                  href={buildDownloadUrl(resolvedParams.id, "download")}
                   className="btn-interactive px-3 py-1.5 bg-primary text-on-primary text-xs micro-label font-bold rounded-[8px] inline-flex items-center gap-1.5 shadow-sm"
                 >
                   <span className="material-symbols-outlined text-[15px]">download</span>
@@ -1012,7 +1016,7 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
             {job.status === "completed" && (
               <>
                 <a
-                  href={`http://127.0.0.1:8000/api/v1/jobs/${resolvedParams.id}/report.json`}
+                  href={buildDownloadUrl(resolvedParams.id, "report.json")}
                   download={`${resolvedParams.id}_execution_report.json`}
                   className="btn-interactive w-full sm:w-auto px-4 py-2 bg-surface border border-border-base hover:border-primary text-foreground micro-label rounded-[8px] inline-flex items-center justify-center gap-2 transition-all shadow-sm font-bold"
                 >
@@ -1020,7 +1024,7 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
                   Download Execution JSON
                 </a>
                 <a
-                  href={`http://127.0.0.1:8000/api/v1/jobs/${resolvedParams.id}/download`}
+                  href={buildDownloadUrl(resolvedParams.id, "download")}
                   className="btn-interactive w-full sm:w-auto px-4 py-2 bg-primary text-on-primary border border-primary hover:opacity-95 micro-label rounded-[8px] inline-flex items-center justify-center gap-2 transition-all shadow-sm font-bold"
                 >
                   <span className="material-symbols-outlined text-[16px]">download</span>

@@ -4,6 +4,7 @@ import { useState, useEffect } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useTheme } from "next-themes";
+import { getDocsUrl } from "@/lib/api";
 
 export default function DashboardLayout({
   children,
@@ -64,7 +65,7 @@ export default function DashboardLayout({
                 <span className="material-symbols-outlined text-[18px]">dashboard</span>
               </Link>
               <a 
-                href="http://localhost:8000/docs" 
+                href={getDocsUrl()} 
                 target="_blank" 
                 rel="noopener noreferrer"
                 className="w-10 h-10 flex items-center justify-center transition-all duration-150 rounded-[10px] border text-secondary border-transparent hover:text-primary hover:border-border-base hover:bg-surface-container"
@@ -140,7 +141,7 @@ export default function DashboardLayout({
                     Orchestrator Console
                   </Link>
                   <a 
-                    href="http://localhost:8000/docs" 
+                    href={getDocsUrl()} 
                     target="_blank" 
                     rel="noopener noreferrer"
                     className="flex items-center gap-3 px-3 py-2.5 rounded-[10px] text-xs font-sans font-medium text-secondary hover:text-foreground hover:bg-surface-container transition-all border border-transparent"

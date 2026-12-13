@@ -4,6 +4,7 @@ import { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { StyledSelect } from "@/components/styled-select";
+import { API_BASE_URL, apiFetch, apiUrl, getAuthHeaders } from "@/lib/api";
 
 export default function OrchestratorDashboard() {
   const router = useRouter();
@@ -34,8 +35,8 @@ export default function OrchestratorDashboard() {
     const fetchData = async () => {
       try {
         const [jobsRes, workersRes] = await Promise.allSettled([
-          fetch("http://127.0.0.1:8000/api/v1/jobs"),
-          fetch("http://127.0.0.1:8000/api/v1/workers")
+          apiFetch("/api/v1/jobs"),
+          apiFetch("/api/v1/workers")
         ]);
         if (jobsRes.status === "fulfilled" && jobsRes.value.ok) {
           const data = await jobsRes.value.json();
@@ -165,7 +166,10 @@ export default function OrchestratorDashboard() {
       const data = await new Promise<{ job_id?: string }>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         uploadXhrRef.current = xhr;
-        xhr.open("POST", "http://127.0.0.1:8000/api/v1/jobs/upload_and_submit");
+        xhr.open("POST", apiUrl("/api/v1/jobs/upload_and_submit"));
+        for (const [headerKey, headerVal] of Object.entries(getAuthHeaders())) {
+          xhr.setRequestHeader(headerKey, headerVal);
+        }
 
         xhr.upload.onprogress = (evt) => {
           if (evt.lengthComputable && evt.total > 0) {
@@ -200,7 +204,13 @@ export default function OrchestratorDashboard() {
 
         xhr.onerror = () => {
           uploadXhrRef.current = null;
-          reject(new Error("Failed to submit job. Please ensure the backend is running on port 8000."));
+          reject(
+            new Error(
+              API_BASE_URL
+                ? `Failed to submit job. Please verify the orchestrator API (${API_BASE_URL}) is reachable.`
+                : "Failed to submit job. Please verify the orchestrator API is reachable."
+            )
+          );
         };
 
         xhr.onabort = () => {
@@ -233,7 +243,7 @@ export default function OrchestratorDashboard() {
   const handleDeleteJob = async (jobId: string, e: React.MouseEvent) => {
     e.stopPropagation();
     try {
-      const res = await fetch(`http://127.0.0.1:8000/api/v1/jobs/${jobId}`, {
+      const res = await apiFetch(`/api/v1/jobs/${jobId}`, {
         method: "DELETE"
       });
       if (res.ok) {
@@ -695,7 +705,7 @@ export default function OrchestratorDashboard() {
                           Upload a single-file PyTorch script implementing <code className="font-mono text-foreground">build_model</code> and <code className="font-mono text-foreground">train_shard</code>.
                         </span>
                         <a
-                          href="http://127.0.0.1:8000/api/v1/training/starter_model.py"
+                          href={apiUrl("/api/v1/training/starter_model.py")}
                           download="model.py"
                           className="px-2.5 py-1 text-[11px] font-mono bg-surface border border-border-base hover:border-primary text-primary rounded-[6px] inline-flex items-center gap-1.5 transition-colors shrink-0"
                         >

@@ -45,3 +45,10 @@ class TaskCompleteRequest(BaseModel):
 class VerifyPasswordRequest(BaseModel):
     password: str
 
+
+class TaskClaimRequest(BaseModel):
+    task_id: str
+    chunk_index: int
+    worker_id: str
+    round: Optional[int] = 1
+

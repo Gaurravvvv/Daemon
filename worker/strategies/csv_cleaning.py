@@ -8,7 +8,7 @@ import tempfile
 import hashlib
 import logging
 from typing import Dict, Any, List, Set, Tuple
-from storage import storage
+from storage import should_use_presigned_download, should_use_presigned_upload, storage
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +49,8 @@ class CSVCleaningStrategy:
         job_id = task_payload.get("job_id", "unknown")
         chunk_index = task_payload.get("chunk_index", 0)
         raw_data_url = task_payload.get("raw_data_url", "")
+        raw_data_get_url = task_payload.get("raw_data_get_url")
+        put_urls = task_payload.get("result_put_urls") or {}
         rules = task_payload.get("rules", {})
 
         do_dedup = rules.get("deduplicate", True)
@@ -60,12 +62,15 @@ class CSVCleaningStrategy:
 
         logger.info(f"[CSVCleaningStrategy] Starting task {task_id} for job {job_id} (chunk {chunk_index})")
 
-        if not raw_data_url.startswith("minio://"):
+        use_presigned_in = should_use_presigned_download(storage, raw_data_get_url)
+        bucket = os.environ.get("MINIO_BUCKET", "daemon-jobs")
+        object_name = ""
+        if raw_data_url and str(raw_data_url).startswith("minio://"):
+            parts = str(raw_data_url).replace("minio://", "").split("/", 1)
+            bucket = parts[0]
+            object_name = parts[1]
+        elif not use_presigned_in:
             raise ValueError(f"Invalid raw_data_url format: {raw_data_url}")
-
-        parts = raw_data_url.replace("minio://", "").split("/", 1)
-        bucket = parts[0]
-        object_name = parts[1]
 
         temp_dir = os.path.join(tempfile.gettempdir(), "daemon_worker")
         os.makedirs(temp_dir, exist_ok=True)
@@ -74,7 +79,10 @@ class CSVCleaningStrategy:
         local_audit_path = os.path.join(temp_dir, f"{task_id}_audit.json")
 
         try:
-            downloaded = storage.download_data(bucket, object_name, local_chunk_path)
+            if use_presigned_in:
+                downloaded = storage.download_from_url(raw_data_get_url, local_chunk_path)
+            else:
+                downloaded = storage.download_data(bucket, object_name, local_chunk_path)
             if not downloaded:
                 raise Exception("Failed to download CSV chunk from MinIO")
 
@@ -205,12 +213,21 @@ class CSVCleaningStrategy:
             with open(local_audit_path, "w", encoding="utf-8") as af:
                 json.dump(audit_metrics, af, indent=2)
 
-            # 4. Upload outputs to MinIO
+            # 4. Upload outputs to MinIO (via presigned PUT when available)
             clean_object_key = f"{job_id}/results/cleaned_chunk_{chunk_index}.csv"
             audit_object_key = f"{job_id}/results/audit_chunk_{chunk_index}.json"
 
-            clean_url = storage.upload_result(bucket, local_clean_path, clean_object_key)
-            audit_url = storage.upload_result(bucket, local_audit_path, audit_object_key)
+            if should_use_presigned_upload(storage, put_urls.get("clean")):
+                storage.upload_to_url(put_urls["clean"], local_clean_path)
+                clean_url = f"minio://{bucket}/{clean_object_key}"
+            else:
+                clean_url = storage.upload_result(bucket, local_clean_path, clean_object_key)
+
+            if should_use_presigned_upload(storage, put_urls.get("audit")):
+                storage.upload_to_url(put_urls["audit"], local_audit_path)
+                audit_url = f"minio://{bucket}/{audit_object_key}"
+            else:
+                audit_url = storage.upload_result(bucket, local_audit_path, audit_object_key)
 
             logger.info(
                 f"[CSVCleaningStrategy] Chunk {chunk_index} finished in {elapsed}s: "

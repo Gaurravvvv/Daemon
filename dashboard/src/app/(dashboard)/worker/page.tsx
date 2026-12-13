@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
+import { apiFetch, setJobAccessToken } from "@/lib/api";
 
 export default function WorkerDashboard() {
   const router = useRouter();
@@ -18,7 +19,7 @@ export default function WorkerDashboard() {
   useEffect(() => {
     const fetchJobs = async () => {
       try {
-        const res = await fetch("http://127.0.0.1:8000/api/v1/jobs");
+        const res = await apiFetch("/api/v1/jobs");
         const data = await res.json();
         setJobs(data.jobs || []);
       } catch (e) {
@@ -100,13 +101,17 @@ export default function WorkerDashboard() {
     setPasswordError("");
     
     try {
-      const res = await fetch(`http://127.0.0.1:8000/api/v1/jobs/${selectedJob.job_id}/verify_password`, {
+      const res = await apiFetch(`/api/v1/jobs/${selectedJob.job_id}/verify_password`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ password: passwordInput })
       });
       
       if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data?.access_token) {
+          setJobAccessToken(selectedJob.job_id, data.access_token);
+        }
         router.push(`/worker/job/${selectedJob.job_id}`);
       } else {
         setPasswordError("Incorrect passkey. Access denied.");

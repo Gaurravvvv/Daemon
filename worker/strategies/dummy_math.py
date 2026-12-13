@@ -3,9 +3,10 @@ import time
 import json
 import os
 import tempfile
-from storage import storage
+from storage import should_use_presigned_upload, storage
 
 logger = logging.getLogger(__name__)
+
 
 class DummyMathStrategy:
     """
@@ -18,14 +19,15 @@ class DummyMathStrategy:
         job_id = task_payload.get("job_id", "unknown")
         chunk_index = task_payload.get("chunk_index", 0)
         raw_data_url = task_payload.get("raw_data_url", "")
-        
+        put_urls = task_payload.get("result_put_urls") or {}
+
         logger.info(f"Starting computation for task {task_id}")
-        
+
         start_time = time.time()
         # Simulate compute work
         time.sleep(1.5)
         elapsed_ms = int((time.time() - start_time) * 1000)
-        
+
         result = {
             "task_id": task_id,
             "job_id": job_id,
@@ -34,26 +36,36 @@ class DummyMathStrategy:
             "compute_time_ms": elapsed_ms,
             "output": f"Batch compute partition {chunk_index} verified and resolved successfully."
         }
-        
-        # Upload result JSON to MinIO so results are downloadable
+
+        temp_dir = os.path.join(tempfile.gettempdir(), "daemon_worker")
+        os.makedirs(temp_dir, exist_ok=True)
+        result_path = os.path.join(temp_dir, f"{task_id}_result.json")
+
+        # Upload result JSON to MinIO (or presigned PUT URL)
         try:
-            bucket = "daemon-jobs"
+            bucket = os.environ.get("MINIO_BUCKET", "daemon-jobs")
             if raw_data_url.startswith("minio://"):
                 parts = raw_data_url.replace("minio://", "").split("/", 1)
-                if parts:
+                if parts and parts[0]:
                     bucket = parts[0]
-                    
-            temp_dir = os.path.join(tempfile.gettempdir(), "daemon_worker")
-            os.makedirs(temp_dir, exist_ok=True)
-            result_path = os.path.join(temp_dir, f"{task_id}_result.json")
-            
-            with open(result_path, "w") as f:
+
+            with open(result_path, "w", encoding="utf-8") as f:
                 json.dump(result, f, indent=2)
-                
-            storage.upload_result(bucket, result_path, f"{job_id}/results/{task_id}_math_result.json")
-            logger.info(f"Uploaded math result to MinIO: {job_id}/results/{task_id}_math_result.json")
+
+            object_key = f"{job_id}/results/{task_id}_math_result.json"
+            if should_use_presigned_upload(storage, put_urls.get("result")):
+                storage.upload_to_url(put_urls["result"], result_path)
+            else:
+                storage.upload_result(bucket, result_path, object_key)
+            logger.info(f"Uploaded math result to MinIO: {object_key}")
         except Exception as e:
             logger.warning(f"Could not upload result artifact to MinIO: {e}")
-        
+        finally:
+            if os.path.exists(result_path):
+                try:
+                    os.remove(result_path)
+                except Exception:
+                    pass
+
         logger.info(f"Completed computation for task {task_id}")
         return result

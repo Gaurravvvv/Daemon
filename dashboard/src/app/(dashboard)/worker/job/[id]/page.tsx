@@ -4,6 +4,7 @@ import React, { useState, useEffect, useRef, use } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { StyledSelect } from "@/components/styled-select";
+import { API_BASE_URL, apiFetch, isLoopbackApiBase } from "@/lib/api";
 
 interface EventLog {
   timestamp: string;
@@ -28,7 +29,9 @@ export default function WorkerJobDetails({ params }: { params: Promise<{ id: str
   useEffect(() => {
     const fetchJob = async () => {
       try {
-        const res = await fetch(`http://127.0.0.1:8000/api/v1/jobs/${resolvedParams.id}`);
+        const res = await apiFetch(`/api/v1/jobs/${resolvedParams.id}`, {
+          jobId: resolvedParams.id,
+        });
         if (!res.ok) {
            if (res.status === 404) router.push("/worker");
            return;
@@ -46,9 +49,9 @@ export default function WorkerJobDetails({ params }: { params: Promise<{ id: str
     const fetchEvents = async () => {
       try {
         const url = lastTimestampRef.current
-          ? `http://127.0.0.1:8000/api/v1/jobs/${resolvedParams.id}/events?after=${encodeURIComponent(lastTimestampRef.current)}`
-          : `http://127.0.0.1:8000/api/v1/jobs/${resolvedParams.id}/events`;
-        const res = await fetch(url);
+          ? `/api/v1/jobs/${resolvedParams.id}/events?after=${encodeURIComponent(lastTimestampRef.current)}`
+          : `/api/v1/jobs/${resolvedParams.id}/events`;
+        const res = await apiFetch(url, { jobId: resolvedParams.id });
         if (!res.ok) return;
         const data = await res.json();
         const newEvents: EventLog[] = data.events || [];
@@ -81,7 +84,9 @@ export default function WorkerJobDetails({ params }: { params: Promise<{ id: str
   useEffect(() => {
     const fetchNetworkInfo = async () => {
       try {
-        const res = await fetch("http://127.0.0.1:8000/api/v1/network-info");
+        const res = await apiFetch("/api/v1/network-info", {
+          jobId: resolvedParams.id,
+        });
         if (res.ok) {
           setNetworkInfo(await res.json());
         }
@@ -108,11 +113,21 @@ export default function WorkerJobDetails({ params }: { params: Promise<{ id: str
     networkInfo?.master_ip && networkInfo.master_ip !== "host.docker.internal"
       ? networkInfo.master_ip
       : "";
+  const remoteOrchestratorUrl =
+    API_BASE_URL && !isLoopbackApiBase()
+      ? API_BASE_URL
+      : API_BASE_URL === "" && typeof window !== "undefined"
+        ? window.location.origin
+        : resolvedMasterIp
+          ? `http://${resolvedMasterIp}:8000`
+          : "";
+  const remoteRabbitHost = resolvedMasterIp || "<rabbitmq-host>";
+  const canUseRemoteTarget = Boolean(remoteOrchestratorUrl || resolvedMasterIp);
   const nativeCommand = `start_worker.bat`;
   const dockerCommand =
-    dockerTarget === "remote" && resolvedMasterIp
-      ? `docker run --rm -it --gpus all -e ORCHESTRATOR_URL="http://${resolvedMasterIp}:8000" -e RABBITMQ_URL="amqp://guest:guest@${resolvedMasterIp}:5672/" -e MINIO_URL="http://${resolvedMasterIp}:9090" -e POOL_ID="${poolId}" ${dockerImage}`
-      : `docker run --rm -it --gpus all --add-host=host.docker.internal:host-gateway -e POOL_ID="${poolId}" ${dockerImage}`;
+    dockerTarget === "remote" && canUseRemoteTarget
+      ? `docker run --rm -it --gpus all -e ORCHESTRATOR_URL="${remoteOrchestratorUrl}" -e RABBITMQ_URL="amqp://<user>:<pass>@${remoteRabbitHost}:5672/" -e WORKER_AUTH_TOKEN="<worker-token>" -e POOL_ID="${poolId}" ${dockerImage}`
+      : `docker run --rm -it --gpus all --add-host=host.docker.internal:host-gateway -e WORKER_AUTH_TOKEN="<worker-token>" -e POOL_ID="${poolId}" ${dockerImage}`;
 
   const copyCommand = () => {
     navigator.clipboard.writeText(attachMode === "script" ? nativeCommand : dockerCommand);
@@ -310,7 +325,7 @@ export default function WorkerJobDetails({ params }: { params: Promise<{ id: str
             <div className="space-y-3 font-sans text-xs text-secondary">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p>Run the containerized worker node from any terminal or directory:</p>
-                {resolvedMasterIp && (
+                {canUseRemoteTarget && (
                   <div className="flex items-center gap-1 bg-surface-container p-0.5 rounded-[6px] border border-border-base">
                     <button
                       type="button"
@@ -321,7 +336,7 @@ export default function WorkerJobDetails({ params }: { params: Promise<{ id: str
                           : "text-secondary hover:text-foreground"
                       }`}
                     >
-                      Network ({resolvedMasterIp})
+                      {resolvedMasterIp ? `Network (${resolvedMasterIp})` : "Network (Remote)"}
                     </button>
                     <button
                       type="button"
