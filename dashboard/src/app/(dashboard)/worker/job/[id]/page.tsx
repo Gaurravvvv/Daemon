@@ -79,6 +79,7 @@ export default function WorkerJobDetails({ params }: { params: Promise<{ id: str
     master_ip?: string;
     tailscale_ip?: string | null;
     lan_ip?: string | null;
+    env?: string;
   } | null>(null);
 
   useEffect(() => {
@@ -123,11 +124,17 @@ export default function WorkerJobDetails({ params }: { params: Promise<{ id: str
           : "";
   const remoteRabbitHost = resolvedMasterIp || "<rabbitmq-host>";
   const canUseRemoteTarget = Boolean(remoteOrchestratorUrl || resolvedMasterIp);
+  const isProdMode = networkInfo?.env === "production";
+  const remoteRabbitUrl = isProdMode
+    ? `amqp://<user>:<pass>@${remoteRabbitHost}:5672/`
+    : `amqp://guest:guest@${remoteRabbitHost}:5672/`;
+  const authTokenFlag = isProdMode ? ' -e WORKER_AUTH_TOKEN="<worker-token>"' : "";
+  const minioFlag = !isProdMode && resolvedMasterIp ? ` -e MINIO_URL="http://${resolvedMasterIp}:9090"` : "";
   const nativeCommand = `start_worker.bat`;
   const dockerCommand =
     dockerTarget === "remote" && canUseRemoteTarget
-      ? `docker run --rm -it --gpus all -e ORCHESTRATOR_URL="${remoteOrchestratorUrl}" -e RABBITMQ_URL="amqp://<user>:<pass>@${remoteRabbitHost}:5672/" -e WORKER_AUTH_TOKEN="<worker-token>" -e POOL_ID="${poolId}" ${dockerImage}`
-      : `docker run --rm -it --gpus all --add-host=host.docker.internal:host-gateway -e WORKER_AUTH_TOKEN="<worker-token>" -e POOL_ID="${poolId}" ${dockerImage}`;
+      ? `docker run --rm -it --gpus all -e ORCHESTRATOR_URL="${remoteOrchestratorUrl}" -e RABBITMQ_URL="${remoteRabbitUrl}"${minioFlag}${authTokenFlag} -e POOL_ID="${poolId}" ${dockerImage}`
+      : `docker run --rm -it --gpus all --add-host=host.docker.internal:host-gateway -e ORCHESTRATOR_URL="http://host.docker.internal:8000" -e RABBITMQ_URL="amqp://${isProdMode ? "<user>:<pass>" : "guest:guest"}@host.docker.internal:5672/"${!isProdMode ? ' -e MINIO_URL="http://host.docker.internal:9090"' : ""}${authTokenFlag} -e POOL_ID="${poolId}" ${dockerImage}`;
 
   const copyCommand = () => {
     navigator.clipboard.writeText(attachMode === "script" ? nativeCommand : dockerCommand);

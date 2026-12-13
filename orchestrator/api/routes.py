@@ -1386,6 +1386,7 @@ def _detect_master_network() -> Dict[str, Optional[str]]:
         "master_ip": recommended,
         "tailscale_ip": tailscale_ip,
         "lan_ip": lan_ip,
+        "env": get_settings().daemon_env,
     }
 
 

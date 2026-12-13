@@ -83,6 +83,13 @@ echo.
 echo ===================================================
 echo [2/4] Starting FastAPI Orchestrator (Backend on 0.0.0.0:8000)...
 echo ===================================================
+powershell -NoProfile -Command "Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }" >nul 2>&1
+if /i not "%DAEMON_ENV%"=="production" if not defined MINIO_PUBLIC_URL (
+    for /f "delims=" %%I in ('python -c "import sys; sys.path.insert(0, r'%~dp0orchestrator'); from api.routes import _detect_master_network; ip = _detect_master_network().get('master_ip'); print(f'http://{ip}:9090' if ip and ip != 'host.docker.internal' else '')" 2^>nul') do set "MINIO_PUBLIC_URL=%%I"
+)
+if defined MINIO_PUBLIC_URL (
+    echo [OK] Presigned MinIO public endpoint: %MINIO_PUBLIC_URL%
+)
 if defined VENV_ACTIVATE (
     start "DaeMon Orchestrator" cmd /k "cd /d "%~dp0orchestrator" && call "%VENV_ACTIVATE%" && python -m uvicorn main:app --reload --host 0.0.0.0 --port 8000"
 ) else (

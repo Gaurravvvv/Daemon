@@ -1,15 +1,17 @@
 import asyncio
 from contextlib import asynccontextmanager
 import logging
+import os
 from typing import Dict
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from api.routes import evaluate_readiness, router as api_router
+from api.routes import _detect_master_network, evaluate_readiness, router as api_router
 from core.aggregator import monitor_jobs
-from core.config import get_settings, validate_production_settings
+from core.config import get_settings, reset_settings_cache, validate_production_settings
 from services.database import close_mongo_connection, connect_to_mongo, db
 from services.rabbitmq import rabbitmq_client
 from services.redis_client import redis_manager
@@ -23,6 +25,20 @@ async def lifespan(app: FastAPI):
     # Startup
     settings = get_settings()
     validate_production_settings(settings)
+    if not settings.is_production and not (os.environ.get("MINIO_PUBLIC_URL") or "").strip():
+        try:
+            parsed_minio = urlparse(settings.effective_minio_url)
+            if parsed_minio.hostname in ("localhost", "127.0.0.1"):
+                detected_ip = _detect_master_network().get("master_ip")
+                if detected_ip and detected_ip not in ("localhost", "127.0.0.1", "host.docker.internal"):
+                    netloc = f"{detected_ip}:{parsed_minio.port}" if parsed_minio.port else detected_ip
+                    os.environ["MINIO_PUBLIC_URL"] = parsed_minio._replace(netloc=netloc).geturl()
+                    reset_settings_cache()
+                    if hasattr(storage, "_init_clients"):
+                        storage._init_clients()
+                    logger.info("Auto-configured dev MINIO_PUBLIC_URL=%s", os.environ["MINIO_PUBLIC_URL"])
+        except Exception as exc:
+            logger.warning("Could not auto-configure dev MINIO_PUBLIC_URL: %s", exc)
     await connect_to_mongo()
     redis_manager.connect()
     rabbitmq_client.connect()
