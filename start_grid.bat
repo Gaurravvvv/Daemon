@@ -83,7 +83,12 @@ echo.
 echo ===================================================
 echo [2/4] Starting FastAPI Orchestrator (Backend on 0.0.0.0:8000)...
 echo ===================================================
-powershell -NoProfile -Command "Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }" >nul 2>&1
+call :free_port 8000
+if errorlevel 1 (
+    echo [ERROR] Port 8000 is still occupied and could not be freed.
+    pause
+    exit /b 1
+)
 if /i not "%DAEMON_ENV%"=="production" if not defined MINIO_PUBLIC_URL (
     for /f "delims=" %%I in ('python -c "import sys; sys.path.insert(0, r'%~dp0orchestrator'); from api.routes import _detect_master_network; ip = _detect_master_network().get('master_ip'); print(f'http://{ip}:9090' if ip and ip != 'host.docker.internal' else '')" 2^>nul') do set "MINIO_PUBLIC_URL=%%I"
 )
@@ -101,6 +106,13 @@ echo.
 echo ===================================================
 echo [3/4] Starting Next.js Dashboard (Frontend on port 5555)...
 echo ===================================================
+call :free_port 5555
+if errorlevel 1 (
+    echo [ERROR] Port 5555 is still occupied and could not be freed.
+    pause
+    exit /b 1
+)
+if exist "%~dp0dashboard\.next\dev\lock" del /f /q "%~dp0dashboard\.next\dev\lock" >nul 2>&1
 if not exist "%~dp0dashboard\node_modules\.bin\next.cmd" (
     echo [..] Dashboard dependencies not installed. Running npm install...
     pushd "%~dp0dashboard"
@@ -137,6 +149,11 @@ echo    start_worker.bat
 echo ===================================================
 echo You may minimize this console.
 exit /b 0
+
+:free_port
+set "TARGET_PORT=%~1"
+powershell -NoProfile -Command "$p = [int]%TARGET_PORT%; $portPids = @(Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | Where-Object { $_ -gt 0 }); if ($portPids.Count -gt 0) { Write-Host ('[..] Port ' + $p + ' is in use (PID ' + ($portPids -join ', ') + '). Freeing...'); foreach ($id in $portPids) { & taskkill /F /T /PID $id *> $null }; for ($i = 0; $i -lt 20; $i++) { Start-Sleep -Milliseconds 200; if (-not (Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue)) { Write-Host ('[OK] Port ' + $p + ' is now free.'); break } }; if (Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue) { Write-Host ('[ERROR] Could not free port ' + $p + '.'); exit 1 } }"
+exit /b %errorlevel%
 
 :verify_orchestrator_reqs
 python -c "import importlib.metadata as m, re, sys; req_file = sys.argv[1]; installed = {re.sub(r'[-_.]+', '-', (d.metadata['Name'] or '')).lower() for d in m.distributions()}; missing = []; [missing.append(pkg) for line in open(req_file, encoding='utf-8') for s in [line.split('#', 1)[0].strip()] if s for pkg in [re.split(r'[=<>~;\[]|' + chr(33), s.split(';', 1)[0], maxsplit=1)[0].strip()] if pkg and re.sub(r'[-_.]+', '-', pkg).lower() not in installed]; (print('[MISSING] Packages not installed in venv: ' + ', '.join(missing)), sys.exit(1)) if missing else None; import fastapi, uvicorn, motor, pydantic, pydantic_settings, redis, pika, boto3, dotenv, numpy, torch, PIL; print('[OK] Verified ' + str(len(installed)) + ' venv packages (including torch ' + torch.__version__ + ').')" "%~dp0orchestrator\requirements.txt"

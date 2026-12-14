@@ -7,6 +7,7 @@ import { StyledSelect } from "@/components/styled-select";
 import { apiFetch, buildDownloadUrl } from "@/lib/api";
 
 interface EventLog {
+  _id?: string;
   timestamp: string;
   source: string;
   level: string;
@@ -74,24 +75,44 @@ export default function OrchestratorJobDetails({ params }: { params: Promise<{ i
 
   // Poll real events from the API
   useEffect(() => {
+    let cancelled = false;
+    lastTimestampRef.current = null;
+    setEvents([]);
+
+    const eventKey = (e: EventLog) =>
+      e._id || `${e.timestamp}|${e.source}|${e.level}|${e.message}`;
+
     const fetchEvents = async () => {
       try {
         const url = lastTimestampRef.current
           ? `/api/v1/jobs/${resolvedParams.id}/events?after=${encodeURIComponent(lastTimestampRef.current)}`
           : `/api/v1/jobs/${resolvedParams.id}/events`;
         const res = await apiFetch(url, { jobId: resolvedParams.id });
-        if (!res.ok) return;
+        if (!res.ok || cancelled) return;
         const data = await res.json();
+        if (cancelled) return;
         const newEvents: EventLog[] = data.events || [];
         if (newEvents.length > 0) {
-          setEvents(prev => [...prev, ...newEvents]);
+          setEvents(prev => {
+            const seen = new Set(prev.map(eventKey));
+            const unique = newEvents.filter(e => {
+              const key = eventKey(e);
+              if (seen.has(key)) return false;
+              seen.add(key);
+              return true;
+            });
+            return unique.length > 0 ? [...prev, ...unique] : prev;
+          });
           lastTimestampRef.current = newEvents[newEvents.length - 1].timestamp;
         }
       } catch (e) { /* retry next interval */ }
     };
     fetchEvents();
     const interval = setInterval(fetchEvents, 2000);
-    return () => clearInterval(interval);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
   }, [resolvedParams.id]);
 
   // Auto-scroll terminal internally
