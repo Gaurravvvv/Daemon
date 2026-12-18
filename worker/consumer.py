@@ -10,10 +10,7 @@ import uuid
 import pika
 import requests
 
-from strategies.dummy_math import DummyMathStrategy
 from strategies.image_processing import ImageProcessingStrategy
-from strategies.matrix_strategy import MatrixMultiplicationStrategy
-from strategies.crypto_strategy import CryptoSearchStrategy
 from strategies.csv_cleaning import CSVCleaningStrategy
 from strategies.text_cleaning import TextCleaningStrategy
 
@@ -33,6 +30,10 @@ TRAINING_STRATEGY_ALIASES = (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class UnsupportedStrategyError(ValueError):
+    """Raised when a task payload requests a removed or unknown job strategy."""
 
 
 class TaskConsumer:
@@ -109,7 +110,7 @@ class TaskConsumer:
 
     def _execute_strategy(self, clean_type: str, task_payload: dict) -> dict:
         """Execute the strategy matching the normalized job type."""
-        if clean_type in ("csv", "csv_cleaning", "tabular", "data_cleaning"):
+        if clean_type in ("csv", "csv_cleaning", "tabular", "data_cleaning", "structured"):
             return CSVCleaningStrategy.execute(task_payload)
         if clean_type in ("text", "text_cleaning", "jsonl", "ndjson", "unstructured", "corpus", "llm_prep"):
             return TextCleaningStrategy.execute(task_payload)
@@ -117,11 +118,7 @@ class TaskConsumer:
             return ModelTrainingStrategy.execute(task_payload)
         if clean_type in ("image", "image_processing"):
             return ImageProcessingStrategy.execute(task_payload)
-        if clean_type in ("math", "matrix", "matrix_multiplication"):
-            return MatrixMultiplicationStrategy.execute(task_payload)
-        if clean_type in ("crypto", "cryptography", "pow"):
-            return CryptoSearchStrategy.execute(task_payload)
-        return DummyMathStrategy.execute(task_payload)
+        raise UnsupportedStrategyError(f"Unsupported job strategy: {clean_type!r}")
 
     def process_message(self, ch, method, properties, body):
         task_payload = None
@@ -133,7 +130,7 @@ class TaskConsumer:
             chunk_index = task_payload.get("chunk_index", "?")
             chunk_label = (chunk_index + 1) if isinstance(chunk_index, int) else chunk_index
             total_chunks = task_payload.get("total_chunks", 10)
-            job_type = task_payload.get("job_type", "math")
+            job_type = task_payload.get("job_type", "")
             compute_mode = task_payload.get("compute_mode", "any")
 
             logger.info(f"Received task: {task_id} (job: {job_id}, compute: {compute_mode})")
@@ -183,8 +180,6 @@ class TaskConsumer:
             clean_type = str(job_type).lower().strip()
             gpu_capable_strategy = clean_type in (
                 "image", "image_processing",
-                "math", "matrix", "matrix_multiplication",
-                "crypto", "cryptography", "pow",
                 *TRAINING_STRATEGY_ALIASES,
             )
             device_tag = (
@@ -297,7 +292,7 @@ class TaskConsumer:
                     new_progress = progress_data.get("progress", "?")
                     logger.info(f"Progress updated for job {job_id}: {new_progress}%")
 
-                    if clean_type in ("csv", "csv_cleaning", "tabular", "data_cleaning"):
+                    if clean_type in ("csv", "csv_cleaning", "tabular", "data_cleaning", "structured"):
                         retained = result.get("retained_rows", "?")
                         dups = result.get("duplicates_removed", 0)
                         pii = result.get("pii_masked", 0)
@@ -332,6 +327,40 @@ class TaskConsumer:
         except json.JSONDecodeError as e:
             logger.error(f"Failed to parse task message body: {e}")
             ch.basic_ack(delivery_tag=method.delivery_tag)
+
+        except UnsupportedStrategyError as e:
+            logger.error(f"Unsupported strategy for task {task_id}: {e}")
+            ch.basic_ack(delivery_tag=method.delivery_tag)
+            job_id = task_payload.get("job_id", "unknown") if task_payload else "unknown"
+            chunk_index = task_payload.get("chunk_index", 0) if task_payload else 0
+            total_chunks = task_payload.get("total_chunks", 10) if task_payload else 10
+            raw_job_type = task_payload.get("job_type", "") if task_payload else ""
+            self._emit(
+                job_id,
+                "ERROR",
+                f"{self.worker_id} rejected unsupported strategy '{raw_job_type}': {str(e)[:100]}",
+            )
+            try:
+                headers = self._worker_headers()
+                fail_kwargs = {
+                    "json": {
+                        "total_chunks": total_chunks,
+                        "status": "failed",
+                        "error_message": str(e),
+                        "chunk_index": chunk_index,
+                        "worker_id": self.worker_id,
+                        "round": task_payload.get("round") if task_payload else None,
+                    },
+                    "timeout": 5,
+                }
+                if headers:
+                    fail_kwargs["headers"] = headers
+                requests.post(
+                    f"{self.orchestrator_url}/api/v1/jobs/{job_id}/task_complete",
+                    **fail_kwargs,
+                )
+            except Exception:
+                pass
 
         except Exception as e:
             logger.error(f"Error processing task: {e}")

@@ -155,7 +155,7 @@ def main():
     logger.info(f"Worker ID: {consumer.worker_id}")
 
     try:
-        capabilities = ["math", "crypto", "csv_cleaning", "text_cleaning"]
+        capabilities = ["csv_cleaning", "text_cleaning"]
         if importlib.util.find_spec("torch") is not None:
             capabilities.append("model_training")
         if gpu_info["has_gpu"]:

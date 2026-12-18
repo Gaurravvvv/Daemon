@@ -2,6 +2,8 @@
 
 import { useState, useEffect, useRef, useCallback } from "react";
 import { createPortal } from "react-dom";
+import { useIsClient } from "@/lib/auth-role";
+import { CheckIcon, ChevronDownIcon } from "@/components/icons";
 
 export interface SelectOption {
   value: string;
@@ -40,7 +42,7 @@ export function StyledSelect({
   const currentValue = isControlled ? value! : internalValue;
 
   const [open, setOpen] = useState(false);
-  const [mounted, setMounted] = useState(false);
+  const isClient = useIsClient();
   const [menuStyle, setMenuStyle] = useState<{
     top: number;
     left: number;
@@ -51,10 +53,6 @@ export function StyledSelect({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    setMounted(true);
-  }, []);
-
   const selectedOption =
     options.find((o) => o.value === currentValue) || options[0];
 
@@ -63,11 +61,17 @@ export function StyledSelect({
     if (!btn) return;
     const rect = btn.getBoundingClientRect();
     const gap = 6;
-    const estHeight = Math.min(272, options.length * (size === "compact" ? 34 : 56) + 12);
-    const measuredHeight = menuRef.current ? Math.min(272, menuRef.current.scrollHeight) : estHeight;
+    const estHeight = Math.min(
+      272,
+      options.length * (size === "compact" ? 34 : 56) + 12
+    );
+    const measuredHeight = menuRef.current
+      ? Math.min(272, menuRef.current.scrollHeight)
+      : estHeight;
     const spaceBelow = window.innerHeight - rect.bottom - 12;
     const spaceAbove = rect.top - 12;
-    const openUpward = spaceBelow < Math.min(measuredHeight, 180) && spaceAbove > spaceBelow;
+    const openUpward =
+      spaceBelow < Math.min(measuredHeight, 180) && spaceAbove > spaceBelow;
 
     const availHeight = openUpward
       ? Math.max(120, Math.min(272, spaceAbove - gap))
@@ -88,7 +92,6 @@ export function StyledSelect({
 
   useEffect(() => {
     if (!open) return;
-    updatePosition();
     const rafId = requestAnimationFrame(updatePosition);
     const handleOutside = (e: MouseEvent) => {
       const target = e.target as Node;
@@ -144,7 +147,7 @@ export function StyledSelect({
         onClick={() => setOpen((prev) => !prev)}
         className={
           isCompact
-            ? `h-7 bg-surface border text-[10px] font-mono rounded-[6px] px-2.5 inline-flex items-center justify-between gap-1.5 transition-colors cursor-pointer focus:outline-none ${
+            ? `h-7 bg-surface border text-[11px] font-mono rounded-[6px] px-2.5 inline-flex items-center justify-between gap-1.5 transition-colors cursor-pointer focus:outline-none ${
                 open
                   ? "border-primary text-foreground ring-1 ring-primary"
                   : "border-border-base text-secondary hover:border-border-hover hover:text-foreground"
@@ -159,17 +162,15 @@ export function StyledSelect({
         <span className="truncate text-left">
           {selectedOption ? selectedOption.label : placeholder}
         </span>
-        <span
-          className={`material-symbols-outlined shrink-0 text-secondary transition-transform duration-150 ${
-            isCompact ? "text-[14px]" : "text-[18px]"
+        <ChevronDownIcon
+          className={`shrink-0 text-secondary transition-transform duration-150 ${
+            isCompact ? "text-[14px]" : "text-[16px]"
           } ${open ? "rotate-180 text-primary" : ""}`}
-        >
-          expand_more
-        </span>
+        />
       </button>
 
       {open &&
-        mounted &&
+        isClient &&
         createPortal(
           <div
             ref={menuRef}
@@ -238,13 +239,11 @@ export function StyledSelect({
                     )}
                   </div>
                   {isSelected && (
-                    <span
-                      className={`material-symbols-outlined shrink-0 text-primary ${
-                        isCompact ? "text-[13px]" : "text-[16px]"
+                    <CheckIcon
+                      className={`shrink-0 text-primary ${
+                        isCompact ? "text-[13px]" : "text-[15px]"
                       }`}
-                    >
-                      check
-                    </span>
+                    />
                   )}
                 </button>
               );

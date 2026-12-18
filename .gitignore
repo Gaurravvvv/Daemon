@@ -52,15 +52,10 @@ next-env.d.ts
 evaluation/
 datasets/
 test_data/
-test_data_math/
-test_data_crypto/
 *.csv
 *.jsonl
 cleaned_corpus_*
 test_upload.*
-math_payload.zip
-crypto_payload.zip
-payload.zip
 *_payload.zip
 *.zip
 

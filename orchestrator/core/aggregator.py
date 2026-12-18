@@ -11,8 +11,6 @@ import zipfile
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-import numpy as np
-
 from core.config import get_settings
 from services.database import db
 from services.rabbitmq import rabbitmq_client
@@ -125,7 +123,7 @@ def _build_master_zip_sync(
     try:
         with zipfile.ZipFile(master_zip_path, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
             # 0. Structured CSV Cleaning Workloads: Concatenate clean chunks & compile audit summary
-            if job_type in ("csv", "csv_cleaning", "tabular", "data_cleaning"):
+            if job_type in ("csv", "csv_cleaning", "tabular", "data_cleaning", "structured"):
                 csv_chunks: List[Tuple[int, str]] = []
                 audit_payloads: List[Dict[str, Any]] = []
 
@@ -355,83 +353,7 @@ def _build_master_zip_sync(
                 summary_metadata["documents_retained"] = total_retained_docs
                 summary_metadata["duplicates_removed"] = total_dups
 
-            # 1. Math / Matrix Workloads: Stitch sub-blocks into full composite matrix
-            elif job_type in ("math", "matrix", "matrix_multiplication"):
-                slices = []
-                total_time_ms = 0
-                monte_carlo_estimates = []
-
-                for idx, f in enumerate(files):
-                    if f["filename"] == f"{job_id}_master_results.zip":
-                        continue
-                    slice_path = os.path.join(work_dir, f"math_slice_{idx}_{os.path.basename(f['filename'])}")
-                    _download_to_temp_file(f["key"], slice_path)
-                    zf.write(slice_path, arcname=f"chunks/{f['filename']}")
-                    try:
-                        with open(slice_path, "r", encoding="utf-8", errors="replace") as sf:
-                            data = json.load(sf)
-                        if "result_matrix_slice" in data:
-                            slices.append((data.get("chunk_index", 0), np.array(data["result_matrix_slice"])))
-                        if "compute_time_ms" in data:
-                            total_time_ms += data["compute_time_ms"]
-                        if "pi_monte_carlo" in data:
-                            monte_carlo_estimates.append(data["pi_monte_carlo"])
-                    except Exception:
-                        pass
-
-                if slices:
-                    slices.sort(key=lambda x: x[0])
-                    full_matrix = np.vstack([s[1] for s in slices])
-                    composite_result = {
-                        "job_id": job_id,
-                        "composite_shape": list(full_matrix.shape),
-                        "frobenius_norm": float(np.linalg.norm(full_matrix)),
-                        "total_compute_time_ms": total_time_ms,
-                        "avg_monte_carlo_pi": round(float(np.mean(monte_carlo_estimates)), 6) if monte_carlo_estimates else None,
-                        "matrix_elements": full_matrix.tolist(),
-                    }
-                    composite_path = os.path.join(work_dir, "composite_matrix_result.json")
-                    with open(composite_path, "w", encoding="utf-8") as cf:
-                        json.dump(composite_result, cf, indent=2)
-                    zf.write(composite_path, arcname="composite_matrix_result.json")
-                    summary_metadata["matrix_shape"] = list(full_matrix.shape)
-                    summary_metadata["frobenius_norm"] = composite_result["frobenius_norm"]
-
-            # 2. Cryptographic Workloads: Consolidate found keys & hash rates
-            elif job_type in ("crypto", "cryptography", "pow"):
-                all_found = []
-                total_hashes = 0
-                total_duration = 0.0
-
-                for idx, f in enumerate(files):
-                    if f["filename"] == f"{job_id}_master_results.zip":
-                        continue
-                    slice_path = os.path.join(work_dir, f"crypto_slice_{idx}_{os.path.basename(f['filename'])}")
-                    _download_to_temp_file(f["key"], slice_path)
-                    zf.write(slice_path, arcname=f"batches/{f['filename']}")
-                    try:
-                        with open(slice_path, "r", encoding="utf-8", errors="replace") as sf:
-                            data = json.load(sf)
-                        if "found_preimages" in data:
-                            all_found.extend(data["found_preimages"])
-                        total_hashes += data.get("total_hashes_computed", 0)
-                        total_duration += data.get("compute_duration_s", 0.0)
-                    except Exception:
-                        pass
-
-                crypto_summary = {
-                    "job_id": job_id,
-                    "total_preimages_found": len(all_found),
-                    "found_preimages": all_found,
-                    "total_hashes_computed": total_hashes,
-                    "aggregate_duration_seconds": round(total_duration, 3),
-                    "avg_cluster_hash_rate_hps": round(total_hashes / max(total_duration, 0.001), 1),
-                }
-                zf.writestr("consolidated_crypto_summary.json", json.dumps(crypto_summary, indent=2).encode("utf-8"))
-                summary_metadata["crypto_matches"] = len(all_found)
-                summary_metadata["total_hashes"] = total_hashes
-
-            # 2b. Distributed PyTorch Model Training (FedAvg): Package weights, preprocessor, and training report
+            # 1. Distributed PyTorch Model Training (FedAvg): Package weights, preprocessor, and training report
             elif job_type in ("model_training", "training", "train", "ml_training", "nn_training", "fedavg", "pytorch"):
                 training_mode = str(
                     job.get("training_mode")
@@ -544,8 +466,9 @@ class StateAggregator:
     async def stitch_results(job_id: str):
         """
         Gathers all micro-task output artifacts from MinIO, stitches them
-        into a unified deliverable (composite matrix, consolidated crypto proof, 
-        or organized image bundle), and writes the master deliverable archive.
+        into a unified deliverable (cleaned CSV + audit summary, cleaned text
+        corpus JSONL + audit summary, trained PyTorch model bundle, or
+        organized image bundle), and writes the master deliverable archive.
         """
         logger.info(f"Stitching results for job {job_id}...")
         if hasattr(db.db.jobs, "find_one_and_update"):

@@ -30,8 +30,6 @@ import storage as worker_storage_mod  # noqa: E402
 import strategies.csv_cleaning as csv_strat_mod  # noqa: E402
 import strategies.text_cleaning as text_strat_mod  # noqa: E402
 import strategies.image_processing as img_strat_mod  # noqa: E402
-import strategies.matrix_strategy as matrix_strat_mod  # noqa: E402
-import strategies.crypto_strategy as crypto_strat_mod  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -309,8 +307,6 @@ def test_worker_csv_and_text_strategies_execute_purely_via_presigned_urls(monkey
     "strategy_mod,strategy_cls,task_id,evil_entry",
     [
         (img_strat_mod, img_strat_mod.ImageProcessingStrategy, "zipslip-img-1", "../escape.png"),
-        (matrix_strat_mod, matrix_strat_mod.MatrixMultiplicationStrategy, "zipslip-mat-1", "/etc/passwd"),
-        (crypto_strat_mod, crypto_strat_mod.CryptoSearchStrategy, "zipslip-cry-1", "../../evil.json"),
     ],
 )
 def test_legacy_zip_strategies_reject_zip_slip_and_cleanup_temp_zip(

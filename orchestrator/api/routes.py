@@ -333,11 +333,10 @@ def _normalize_job_type(raw_type: str) -> str:
         return "text_cleaning"
     if cleaned in ("image", "image_processing"):
         return "image"
-    if cleaned in ("math", "matrix", "matrix_multiplication"):
-        return "math"
-    if cleaned in ("crypto", "cryptography", "pow"):
-        return "crypto"
-    return cleaned
+    raise HTTPException(
+        status_code=400,
+        detail=f"Unsupported job_type '{raw_type}'. Supported types: csv_cleaning, text_cleaning, model_training, image.",
+    )
 
 # ── Helper to push events into MongoDB ──
 async def _emit_event(job_id: str, source: str, level: str, message: str, worker_id: str = None):
@@ -422,10 +421,11 @@ async def get_job_preview(job_id: str, request: Request):
 
 @router.post("/jobs/submit", response_model=JobSubmitResponse, status_code=202)
 async def submit_job(job_request: JobSubmitRequest):
-    job_id = f"job-{uuid.uuid4().hex[:10]}"
     normalized_type = _normalize_job_type(job_request.job_type)
+    job_id = f"job-{uuid.uuid4().hex[:10]}"
     split_count = job_request.split_count or 10
     persisted_rules = job_request.rules if job_request.rules is not None else (job_request.parameters or {})
+    cleaned_password = (job_request.password or "").strip()
 
     job_doc = {
         "job_id": job_id,
@@ -449,6 +449,8 @@ async def submit_job(job_request: JobSubmitRequest):
         "rules": persisted_rules,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
+    if cleaned_password:
+        job_doc["password"] = hash_password(cleaned_password)
     await db.db.jobs.insert_one(job_doc)
     
     tasks = await asyncio.to_thread(
@@ -475,7 +477,12 @@ async def submit_job(job_request: JobSubmitRequest):
             }
         },
     )
-    return {"job_id": job_id, "status": "processing"}
+    resp: Dict[str, Any] = {"job_id": job_id, "status": "processing"}
+    if cleaned_password:
+        token, ttl = create_job_access_token(job_id)
+        resp["access_token"] = token
+        resp["expires_in"] = ttl
+    return resp
 
 @router.get("/training/starter_model.py")
 async def download_starter_model():
@@ -528,6 +535,7 @@ async def upload_and_submit(
             )
         cleaning_rules = parsed_rules
 
+    cleaned_password = (password or "").strip()
     custom_model_bytes: Optional[bytes] = None
     training_mode: Optional[str] = None
     if normalized_type == "model_training":
@@ -536,7 +544,7 @@ async def upload_and_submit(
             cleaning_rules.get("training_mode") or ("custom" if has_model_file else "preset")
         ).strip().lower()
         if training_mode == "custom" or has_model_file:
-            if pool_id.strip().lower() == "public_pool" and not (password and password.strip()):
+            if pool_id.strip().lower() == "public_pool" and not cleaned_password:
                 raise HTTPException(
                     status_code=403,
                     detail="Custom model.py jobs require a private pool or access password and cannot run on anonymous public_pool.",
@@ -623,8 +631,8 @@ async def upload_and_submit(
             "rules": cleaning_rules,
             "created_at": datetime.now(timezone.utc).isoformat()
         }
-        if password:
-            job_doc["password"] = hash_password(password)
+        if cleaned_password:
+            job_doc["password"] = hash_password(cleaned_password)
 
         await db.db.jobs.insert_one(job_doc)
 
@@ -737,7 +745,17 @@ async def upload_and_submit(
     
     await _emit_event(job_id, "ORCHESTRATOR", "SUCCESS", f"All {len(tasks)} chunks queued. Distributed execution is now PROCESSING.")
     
-    return {"job_id": job_id, "status": "processing", "raw_data_url": raw_data_url, "partitions": len(tasks)}
+    resp: Dict[str, Any] = {
+        "job_id": job_id,
+        "status": "processing",
+        "raw_data_url": raw_data_url,
+        "partitions": len(tasks),
+    }
+    if cleaned_password:
+        token, ttl = create_job_access_token(job_id)
+        resp["access_token"] = token
+        resp["expires_in"] = ttl
+    return resp
 
 @router.put("/jobs/{job_id}/halt", dependencies=[Depends(require_api_auth)])
 async def halt_job(job_id: str):

@@ -308,14 +308,6 @@ def attach_presigned_urls(task: Dict[str, Any], storage_obj: Any = None) -> Dict
                 "weights": f"{job_id}/rounds/round_{round_num}/weights_chunk_{chunk_index}.pt",
                 "metrics": f"{job_id}/rounds/round_{round_num}/metrics_chunk_{chunk_index}.json",
             }
-        elif job_type in ("math", "matrix", "matrix_multiplication"):
-            key_map = {
-                "result": f"{job_id}/results/{task_id}_matrix_block_{chunk_index}.json",
-            }
-        elif job_type in ("crypto", "cryptography", "pow"):
-            key_map = {
-                "result": f"{job_id}/results/{task_id}_crypto_result_{chunk_index}.json",
-            }
         elif job_type in ("image", "image_processing"):
             key_map = {
                 "edges": f"{job_id}/results/{task_id}_edges_chunk_{chunk_index}.png",
@@ -323,7 +315,7 @@ def attach_presigned_urls(task: Dict[str, Any], storage_obj: Any = None) -> Dict
             }
         else:
             key_map = {
-                "result": f"{job_id}/results/{task_id}_math_result.json",
+                "result": f"{job_id}/results/{task_id}_result_{chunk_index}.json",
             }
 
         put_urls: Dict[str, str] = {}

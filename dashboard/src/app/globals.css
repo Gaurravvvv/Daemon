@@ -1,21 +1,22 @@
 @import "tailwindcss";
 
 :root {
-  /* Existing Light Theme Palette */
-  --background: #ffffff;
-  --foreground: #1a1c1c;
-  --primary: #10B981;
-  --on-primary: #ffffff;
-  --secondary: #5e5e5e;
-  --success-emerald: #10B981;
-  --error-crimson: #EF4444;
-  --border-base: #EAEAEA;
-  --border-hover: #D1D1D1;
-  --surface: #f9f9f9;
-  --surface-container: #eeeeee;
-  --surface-container-highest: #e2e2e2;
-  --bg-subtle: #FAFAFA;
-  --on-surface-variant: #4c4546;
+  /* Warm Amber & Obsidian Studio — Light Mode */
+  --background: #FAF9F6;
+  --surface: #FFFFFF;
+  --surface-container: #F3F1EC;
+  --surface-container-highest: #E7E4DD;
+  --bg-subtle: #F7F5F0;
+  --foreground: #18181B;
+  --secondary: #52525B;
+  --on-surface-variant: #71717A;
+  --border-base: #E6E3DC;
+  --border-hover: #CFC9BE;
+  --primary: #D97706;
+  --on-primary: #FFFFFF;
+  --accent-indigo: #4F46E5;
+  --success-emerald: #059669;
+  --error-crimson: #DC2626;
 
   /* Modern Radius Tokens */
   --radius-sm: 6px;
@@ -25,21 +26,22 @@
 }
 
 .dark {
-  /* Existing Dark Theme Palette */
-  --background: #131313;
-  --foreground: #e2e2e2;
-  --primary: #4edea3;
-  --on-primary: #003824;
-  --secondary: #95d3ba;
+  /* Warm Amber & Obsidian Studio — Dark Mode */
+  --background: #111110;
+  --surface: #181816;
+  --surface-container: #20201D;
+  --surface-container-highest: #2C2C28;
+  --bg-subtle: #0C0C0B;
+  --foreground: #F4F4F0;
+  --secondary: #A1A19A;
+  --on-surface-variant: #8E8E87;
+  --border-base: #2B2B27;
+  --border-hover: #45453E;
+  --primary: #F59E0B;
+  --on-primary: #111110;
+  --accent-indigo: #818CF8;
   --success-emerald: #10B981;
-  --error-crimson: #ffb4ab;
-  --border-base: #353535;
-  --border-hover: #4edea3;
-  --surface: #1b1b1b;
-  --surface-container: #1f1f1f;
-  --surface-container-highest: #353535;
-  --bg-subtle: #0e0e0e;
-  --on-surface-variant: #bbcabf;
+  --error-crimson: #F87171;
 
   /* Modern Radius Tokens */
   --radius-sm: 6px;
@@ -52,9 +54,10 @@
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-primary: var(--primary);
-  --color-color-primary-container: #10B981;
+  --color-color-primary-container: var(--primary);
   --color-on-primary: var(--on-primary);
   --color-secondary: var(--secondary);
+  --color-accent-indigo: var(--accent-indigo);
   --color-success-emerald: var(--success-emerald);
   --color-error-crimson: var(--error-crimson);
   --color-border-base: var(--border-base);
@@ -66,13 +69,17 @@
   --color-on-surface-variant: var(--on-surface-variant);
 
   --font-sans: var(--font-inter);
-  --font-mono: var(--font-courier);
+  --font-mono: var(--font-jetbrains-mono);
 
   --spacing-margin-lg: 24px;
   --spacing-margin-md: 16px;
   --spacing-margin-sm: 8px;
   --spacing-gutter: 16px;
-  --spacing-container-max: 1200px;
+  --spacing-container-max: 1280px;
+}
+
+html {
+  scroll-behavior: smooth;
 }
 
 body {
@@ -81,6 +88,10 @@ body {
   font-family: var(--font-sans), system-ui, -apple-system, sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
 .custom-scrollbar::-webkit-scrollbar {
@@ -106,22 +117,33 @@ body {
   box-shadow: 0 0 6px var(--success-emerald);
 }
 
-/* ── Crisp Geometry & Micro-Interactions ── */
+.studio-card {
+  background-color: var(--surface);
+  border: 1px solid var(--border-base);
+  border-radius: var(--radius-lg);
+}
+
+/* Crisp Geometry & Micro-Interactions */
 .card-interactive {
   transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1),
               border-color 0.2s cubic-bezier(0.16, 1, 0.3, 1),
               box-shadow 0.2s cubic-bezier(0.16, 1, 0.3, 1);
 }
 .card-interactive:hover {
-  transform: translateY(-3px);
+  transform: translateY(-2px);
   border-color: var(--border-hover);
-  box-shadow: 0 8px 24px -4px rgba(0, 0, 0, 0.35);
+  box-shadow: 0 8px 24px -6px rgba(0, 0, 0, 0.18);
+}
+
+.dark .card-interactive:hover {
+  box-shadow: 0 10px 28px -6px rgba(0, 0, 0, 0.45);
 }
 
 .btn-interactive {
   transition: transform 0.15s cubic-bezier(0.16, 1, 0.3, 1),
               background-color 0.15s ease,
-              border-color 0.15s ease;
+              border-color 0.15s ease,
+              opacity 0.15s ease;
 }
 .btn-interactive:hover {
   transform: translateY(-1px);
@@ -130,7 +152,7 @@ body {
   transform: translateY(0);
 }
 
-/* Modern IDE Code Tag / Chip styling */
+/* Studio Code Tag / Chip styling */
 .ide-chip {
   display: inline-flex;
   align-items: center;
@@ -144,7 +166,7 @@ body {
   border: 1px solid var(--border-base);
   background-color: var(--surface-container);
   color: var(--foreground);
-  transition: all 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: border-color 0.15s cubic-bezier(0.16, 1, 0.3, 1);
 }
 .ide-chip:hover {
   border-color: var(--border-hover);
@@ -152,37 +174,37 @@ body {
 
 /* Typography tokens */
 .title-tight {
-  letter-spacing: -0.4px;
+  letter-spacing: -0.025em;
 }
 
 .micro-label {
   font-family: var(--font-mono), monospace;
   font-size: 11px;
-  letter-spacing: 0.4px;
+  letter-spacing: 0.04em;
   text-transform: uppercase;
 }
 
 .kpi-numeral {
-  font-family: var(--font-mono), monospace;
+  font-variant-numeric: tabular-nums;
   font-weight: 700;
-  letter-spacing: -0.4px;
+  letter-spacing: -0.02em;
 }
 
-/* Material Symbols Outlined consistent baseline and center alignment */
-.material-symbols-outlined {
-  font-family: 'Material Symbols Outlined';
-  font-weight: normal;
-  font-style: normal;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  line-height: 1;
-  text-transform: none;
-  letter-spacing: normal;
-  word-wrap: normal;
-  white-space: nowrap;
-  direction: ltr;
-  vertical-align: middle;
-  user-select: none;
-  flex-shrink: 0;
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .reveal-item {
+    opacity: 1 !important;
+    transform: none !important;
+    transition: none !important;
+  }
+  .card-interactive,
+  .btn-interactive {
+    transition: none !important;
+  }
+  .card-interactive:hover,
+  .btn-interactive:hover {
+    transform: none !important;
+  }
 }

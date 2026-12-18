@@ -50,7 +50,7 @@ Main benefits:
 DaeMon has 4 main parts:
 
 1. **Web Dashboard (`dashboard/`, port `5555`):**
-   A Next.js web UI where you switch between **Orchestrator (Admin)** and **Worker** views, upload files, start jobs, watch live terminal logs, inspect charts/previews, and download final results.
+   A Warm Amber Studio Next.js web UI starting with a showcase home page at `/` and a top-right Profile switcher (`admin` / `admin` to open the **Orchestrator** console, or direct **Worker** access with no password needed). On smaller phone screens, a friendly notice asks you to open the compute console on a laptop or desktop computer. Inside the Orchestrator, a Compact Deploy modal gives you drag-and-drop dataset uploads (with Advanced Settings tucked away by default), and a 3-Tab Job Inspector (`Overview & Metrics`, `Live Logs`, and `Output & Preview`) lets you track progress, inspect charts/previews, and download final results.
 2. **Master Orchestrator (`orchestrator/`, port `8000`):**
    A FastAPI server that splits your uploaded file into chunks, tracks progress in MongoDB and Redis, merges results (or averages PyTorch weights across rounds), and serves downloads.
 3. **Storage and Queue (`docker-compose.yml`):**
@@ -117,8 +117,6 @@ flowchart TD
 | **Unstructured Text / JSONL Cleaning** | Cleans `.jsonl`, `.ndjson`, `.txt`, `.md`, `.html`, or `.zip` text files for LLM/RAG prep: strips HTML, removes cookie/nav boilerplate, fixes Unicode, removes short/noisy junk, masks PII/secrets, and removes duplicate documents across chunks. | CPU (Python stdlib) | `cleaned_corpus_{job_id}.jsonl` + audit report ZIP |
 | **Model Training (Distributed GPU)** | Trains PyTorch neural networks across worker GPUs over multiple rounds using Federated Averaging (FedAvg). Supports Built-in Presets (no code) or your own `model.py`. | NVIDIA GPU (`torch.cuda`) with CPU fallback in Hybrid mode | `model.pt` + `preprocessor.json` (Preset) or `trained_weights.pt` (Custom) + `training_report.json` |
 | **Image Processing** | Applies Sobel edge detection and contrast enhancement to images inside `.zip`. | GPU (CuPy) or CPU (NumPy) | Processed images ZIP |
-| **Matrix Multiplication** | Multiplies partitioned matrix blocks in parallel. | CPU (NumPy) / GPU | Result matrices ZIP |
-| **Cryptographic Search** | Searches SHA-256 nonces in parallel across workers and stops early when found. | CPU / GPU | Match result ZIP |
 
 ---
 
@@ -148,7 +146,7 @@ DaeMon uses two worker Docker images so regular cleaning jobs stay small and fas
 
 | Task Type | Docker Image | Dockerfile | Build Command |
 | :--- | :--- | :--- | :--- |
-| CSV, Text, Image, Matrix, Crypto | `daemon-worker` | `worker/Dockerfile` | `docker build -t daemon-worker ./worker` |
+| CSV, Text, Image | `daemon-worker` | `worker/Dockerfile` | `docker build -t daemon-worker ./worker` |
 | Distributed GPU Model Training | `daemon-worker-train` | `worker/Dockerfile.train` | `docker build -f worker/Dockerfile.train -t daemon-worker-train ./worker` |
 
 Note: You can also copy the exact `docker build` and `docker run` commands directly from `/worker` or `/worker/job/[id]` in the Dashboard.
@@ -156,10 +154,10 @@ Note: You can also copy the exact `docker build` and `docker run` commands direc
 ### Option 1: Worker on the Same PC as Master
 
 ```powershell
-# For CSV / Text / Image / Matrix / Crypto (with GPU):
+# For CSV / Text / Image (with GPU):
 docker run --rm -it --gpus all --add-host=host.docker.internal:host-gateway -e POOL_ID="public_pool" daemon-worker
 
-# For CSV / Text / General jobs (CPU only):
+# For CSV / Text / Image (CPU only):
 docker run --rm -it --add-host=host.docker.internal:host-gateway -e POOL_ID="public_pool" -e FORCE_CPU=1 daemon-worker
 
 # For Distributed Model Training (PyTorch GPU):
@@ -273,20 +271,20 @@ python generate_dirty_csv.py
 python generate_dirty_text.py --docs 1000 --output datasets/sample_dirty_text.jsonl --format jsonl
 python generate_dirty_text.py --docs 200 --output datasets/sample_dirty_text.txt --format txt
 
-# Legacy image, matrix, and crypto sample payloads
+# Sample image archive payload for Image Processing
 python generate_test_images.py
-python generate_math_payload.py
-python generate_crypto_payload.py
 ```
 
 Run the automated test suite and frontend build check:
 
 ```powershell
-# Backend, AST sandbox, worker strategies, FedAvg, and E2E tests (68 tests)
+# Backend, AST sandbox, worker strategies, FedAvg, production, and workload tests (111 tests)
+python -m pytest tests/ -q
+# Or run with verbose test names:
 python -m pytest tests/ -v
 
-# Dashboard TypeScript check and Next.js production build
-cd dashboard; npx tsc --noEmit; npm run build
+# Dashboard TypeScript, ESLint, and Next.js production build checks
+cd dashboard; npx tsc --noEmit; npx eslint src --max-warnings=0; npm run build
 ```
 
 ---
@@ -359,19 +357,17 @@ DaeMon/
 │       ├── model_training.py       # Preset + custom model.py training loop with OOM batch halving
 │       ├── csv_cleaning.py         # CSV cleaning strategy
 │       ├── text_cleaning.py        # 6-stage unstructured text cleaning strategy
-│       ├── image_processing.py     # Image edge detection & contrast strategy
-│       ├── matrix_strategy.py      # Block matrix multiplication strategy
-│       ├── crypto_strategy.py      # SHA-256 search strategy
-│       └── dummy_math.py           # Lightweight fallback strategy
+│       └── image_processing.py     # Image edge detection & contrast strategy
 │
-├── dashboard/                      # Next.js 16 + Tailwind CSS Web UI
+├── dashboard/                      # Next.js 16 + Tailwind CSS Web UI (Warm Amber Studio)
 │   └── src/app/
+│       ├── page.tsx                # Showcase landing page and 3-step overview
 │       ├── role-select/page.tsx    # Choose Orchestrator or Worker view
 │       └── (dashboard)/
-│           ├── orchestrator/       # Job launcher, cluster metrics, and job inspector (job/[id])
-│           └── worker/             # Worker status and Docker command generator (job/[id])
+│           ├── orchestrator/       # Compact Deploy modal, cluster metrics, and 3-tab job inspector (job/[id])
+│           └── worker/             # Worker pool browser, Docker/script commands, and telemetry stream (job/[id])
 │
-├── tests/                          # Automated pytest suites (68 tests)
+├── tests/                          # Automated pytest suites (111 tests)
 │   ├── test_ast_sandbox.py
 │   ├── test_training_splitter.py
 │   ├── test_training_presets_worker.py
@@ -383,7 +379,9 @@ DaeMon/
 │   ├── test_text_splitter.py
 │   ├── test_text_cleaning_worker.py
 │   ├── test_text_cleaning_e2e.py
-│   └── test_orchestrator_text_routes.py
+│   ├── test_orchestrator_text_routes.py
+│   ├── test_phase5_workload_cleanup.py
+│   └── test_prod_*.py              # Production auth, config, streaming, presigned, queue, and health tests
 │
 └── generate_*.py                   # Sample dataset and payload generators
 ```

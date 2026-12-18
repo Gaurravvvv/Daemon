@@ -248,7 +248,7 @@ def test_worker_republishes_incremented_retry_and_drops_poisoned_task(monkeypatc
     monkeypatch.setattr(worker_consumer.requests, "get", mock_get)
     monkeypatch.setattr(worker_consumer.requests, "post", mock_post)
     monkeypatch.setattr(
-        worker_consumer.DummyMathStrategy,
+        worker_consumer.ImageProcessingStrategy,
         "execute",
         staticmethod(lambda _payload: (_ for _ in ()).throw(RuntimeError("boom"))),
     )
@@ -258,7 +258,7 @@ def test_worker_republishes_incremented_retry_and_drops_poisoned_task(monkeypatc
         "job_id": "job-poison-1",
         "chunk_index": 0,
         "total_chunks": 1,
-        "job_type": "dummy_unknown",
+        "job_type": "image",
         "compute_mode": "any",
         "retry_count": 0,
     }
@@ -325,7 +325,7 @@ def test_worker_pumps_amqp_heartbeats_during_long_strategy(monkeypatch):
 
     monkeypatch.setattr(worker_consumer.requests, "get", mock_get)
     monkeypatch.setattr(worker_consumer.requests, "post", mock_post)
-    monkeypatch.setattr(worker_consumer.DummyMathStrategy, "execute", staticmethod(slow_strategy))
+    monkeypatch.setattr(worker_consumer.ImageProcessingStrategy, "execute", staticmethod(slow_strategy))
 
     ch = MagicMock()
     payload = {
@@ -333,7 +333,7 @@ def test_worker_pumps_amqp_heartbeats_during_long_strategy(monkeypatch):
         "job_id": "job-slow-1",
         "chunk_index": 0,
         "total_chunks": 1,
-        "job_type": "dummy_unknown",
+        "job_type": "image",
         "compute_mode": "any",
     }
     cons.process_message(ch, SimpleNamespace(delivery_tag=201), None, json.dumps(payload).encode("utf-8"))
@@ -397,7 +397,7 @@ def test_uuid_job_ids_chunk_manifests_task_claim_dup_guard_and_orphan_recovery(m
         "/api/v1/jobs/submit",
         json={
             "job_name": "UUID Submit",
-            "job_type": "math",
+            "job_type": "image",
             "pool_id": "public_pool",
             "raw_data_url": "minio://daemon-jobs/raw/input.zip",
             "split_count": 2,
