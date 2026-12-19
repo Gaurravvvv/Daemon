@@ -23,14 +23,12 @@
 4. [Supported Workloads](#supported-workloads)
 5. [Accounts, Security & Rate Limiting](#accounts-security--rate-limiting)
 6. [Quick Start on Master PC (Windows)](#quick-start-on-master-pc-windows)
-7. [Connecting Worker PCs (Same PC, LAN, Tailscale, or Cloud)](#connecting-worker-pcs-same-pc-lan-tailscale-or-cloud)
+7. [Connecting Worker PCs](#connecting-worker-pcs)
 8. [How Distributed Model Training Works](#how-distributed-model-training-works)
 9. [Manual Setup (Step by Step)](#manual-setup-step-by-step)
-10. [Global \$0 Cloud Deployment](#global-0-cloud-deployment)
-11. [Automated Tests](#automated-tests)
-12. [API Endpoints](#api-endpoints)
-13. [Project Folder Structure](#project-folder-structure)
-14. [Academic Project Info](#academic-project-info)
+10. [Automated Tests](#automated-tests)
+11. [Project Folder Structure](#project-folder-structure)
+12. [Academic Project Info](#academic-project-info)
 
 ---
 
@@ -134,13 +132,13 @@ DaeMon enforces clean compute routing so CPU jobs stay fast on regular laptops a
 
 - **Email + Password Registration with 6-Digit OTP:** Sign up at `/signup`. A 6-digit HMAC-hashed verification code (valid for 10 minutes, max 5 wrong tries, 60-second resend cooldown) is sent over SMTP TLS (`SMTP_HOST`, `SMTP_USER`, `SMTP_PASSWORD`) — or printed in the API terminal when SMTP is unconfigured in local dev.
 - **Google OAuth 2.0 (Passwordless):** Click **Continue with Google** on `/login` or `/signup` (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`). OAuth accounts can add a local password anytime from `/profile` or **Forgot password?**.
-- **Forgot Password (Email OTP Reset):** Click **Forgot password?** on `/login` to receive a 6-digit reset OTP and choose a new password (`/api/v1/auth/forgot-password` -> `/api/v1/auth/reset-password`). Never reveals whether an email is registered (returns a generic `202` message and sends no email if absent).
-- **Per-User Job Isolation & Role Switching:** Signed-in users can switch freely between **Orchestrator** and **Worker** via the header menu, left sidebar rail, or `/profile`. Orchestrator lists are scoped to `created_by` (`GET /api/v1/jobs?scope=mine`), and only the job owner (or operator API token) can halt or delete a job.
+- **Forgot Password (Email OTP Reset):** Click **Forgot password?** on `/login` to receive a 6-digit reset OTP and choose a new password. Never reveals whether an email is registered (returns a safe generic message and sends no email if absent).
+- **Per-User Job Isolation & Role Switching:** Signed-in users can switch freely between **Orchestrator** and **Worker** via the header menu, left sidebar rail, or `/profile`. Orchestrator lists show only jobs created by the signed-in user, and only the job owner can halt or delete a job.
 - **Tiered Redis Rate Limiting:**
-  - **Strict limits** on auth endpoints (`/login`, `/signup`, `/verify-otp`, `/resend-otp`, `/forgot-password`, `/reset-password`, `/google/*`, `/password`), job password checks, uploads, and downloads.
-  - **Generous polling limits** on `/jobs`, `/jobs/{id}`, `/events`, and `/workers`.
-  - **Per-worker-ID limits** on `/workers/{id}/heartbeat`, `/task_claim`, and `/task_complete` so multiple GPUs behind one NAT/Wi-Fi IP never throttle each other.
-  - **Never limited:** `/healthz` and `/readyz`.
+  - **Strict limits** on authentication, OTP requests, password resets, job password checks, uploads, and downloads.
+  - **Generous polling limits** for live dashboard auto-refresh.
+  - **Per-worker-ID limits** on worker heartbeats and task reporting so multiple GPUs behind one NAT/Wi-Fi IP never throttle each other.
+  - **Never limited:** Liveness and readiness health probes.
 - **Custom Code Sandbox & Archive Safety:** Custom `model.py` scripts pass AST inspection (`ast_sandbox.py`) blocking unsafe imports/builtins and must run in `private_cluster_01` or with a hashed job access password; ZIP uploads enforce ZIP-slip path checks and `MAX_UPLOAD_SIZE_BYTES` streaming limits.
 
 ---
@@ -165,7 +163,7 @@ What `start_grid.bat` does automatically:
 
 ---
 
-## Connecting Worker PCs (Same PC, LAN, Tailscale, or Cloud)
+## Connecting Worker PCs
 
 DaeMon uses two specialized worker images:
 
@@ -185,8 +183,8 @@ docker run --rm -it --add-host=host.docker.internal:host-gateway -e POOL_ID="pub
 docker run --rm -it --gpus all --add-host=host.docker.internal:host-gateway -e POOL_ID="public_pool" daemon-worker-train
 ```
 
-### Remote Worker PC (LAN, Tailscale, or Global Cloud)
-Replace `<MASTER_IP>` (or your public cloud URLs from [DEPLOYMENT_PLAN.md](DEPLOYMENT_PLAN.md)) and set `WORKER_AUTH_TOKEN` if enabled on the backend:
+### Remote Worker PC (LAN, Tailscale, or Remote Server)
+Replace `<MASTER_IP>` and set `WORKER_AUTH_TOKEN` if enabled on the backend:
 
 ```powershell
 # GPU Training Worker:
@@ -258,17 +256,6 @@ Open `http://localhost:5555`.
 
 ---
 
-## Global \$0 Cloud Deployment
-
-Want to host the entire project globally on public HTTPS URLs with **\$0 cloud cost**? See **[DEPLOYMENT_PLAN.md](DEPLOYMENT_PLAN.md)** for the full setup covering:
-- **Vercel (Free)** for `dashboard/`
-- **Render Free (512 MB RAM)** for `orchestrator-api` *(works because PyTorch was moved out)* + free 10-minute `/healthz` keep-alive monitor
-- **Hugging Face Spaces Free Docker (16 GB RAM)** *(or Oracle Always Free VM)* for `orchestrator-coordinator`
-- **MongoDB Atlas M0**, **Upstash Redis**, **CloudAMQP Little Lemur (`amqps://`)**, and **Backblaze B2 / Cloudflare R2 (presigned HTTPS)**
-- Full containerized self-hosted Compose setup in [docker-compose.prod.yml](docker-compose.prod.yml) + [deploy/nginx.conf](deploy/nginx.conf)
-
----
-
 ## Automated Tests
 
 Run the automated verification suites:
@@ -288,51 +275,6 @@ docker build --check -f orchestrator/Dockerfile.coordinator ./orchestrator
 
 ---
 
-## API Endpoints
-
-### Health & Auth (`/api/v1/auth`)
-| Method | Endpoint | Purpose |
-| :--- | :--- | :--- |
-| `GET` | `/healthz`, `/readyz` | Liveness and MongoDB/Redis/RabbitMQ/S3 readiness probes |
-| `POST` | `/api/v1/auth/signup` | Register with email/password and send 6-digit Email OTP |
-| `POST` | `/api/v1/auth/verify-otp` | Verify signup OTP, create MongoDB user, and issue JWT |
-| `POST` | `/api/v1/auth/resend-otp` | Resend signup OTP (60s cooldown) |
-| `POST` | `/api/v1/auth/login` | Sign in with email & password (JWT) |
-| `POST` | `/api/v1/auth/forgot-password` | Request 6-digit password-reset OTP (anti-enumeration safe) |
-| `POST` | `/api/v1/auth/reset-password` | Verify reset OTP and update/set local password |
-| `GET` | `/api/v1/auth/google/login` | Start Google OAuth 2.0 consent flow |
-| `GET` | `/api/v1/auth/google/callback` | Verify Google user and redirect with single-use exchange code |
-| `POST` | `/api/v1/auth/google/exchange` | Exchange one-time OAuth code for app JWT |
-| `GET` | `/api/v1/auth/me` | Fetch authenticated user profile & job count |
-| `PATCH` | `/api/v1/auth/profile` | Update name, default workspace role, and preferred pool |
-| `POST` | `/api/v1/auth/password` | Change existing password or set local password on OAuth account |
-
-### Jobs, Training & Workers (`/api/v1`)
-| Method | Endpoint | Purpose |
-| :--- | :--- | :--- |
-| `GET` | `/api/v1/jobs` | List active pool jobs (or `?scope=mine` for Orchestrator owner isolation) |
-| `POST` | `/api/v1/jobs/upload_and_submit` | Stream upload, split into chunks, stage in storage, and queue tasks |
-| `POST` | `/api/v1/jobs/submit` | Submit a job referencing an existing storage key |
-| `POST` | `/api/v1/jobs/{job_id}/verify_password` | Verify access password and issue signed job token |
-| `GET` | `/api/v1/jobs/{job_id}` | Get job progress, round history, audit summary, and worker metrics |
-| `GET` | `/api/v1/jobs/{job_id}/preview` | Get Dirty-vs-Clean text preview samples and drop counts |
-| `GET` | `/api/v1/jobs/{job_id}/events` | Stream job & worker logs (`?after=<iso_timestamp>`) |
-| `POST` | `/api/v1/jobs/{job_id}/events` | Push live log events (Worker auth) |
-| `POST` | `/api/v1/jobs/{job_id}/task_claim` | Claim chunk lease for orphan recovery (Worker auth) |
-| `POST` | `/api/v1/jobs/{job_id}/task_complete` | Report chunk completion/metrics and trigger Coordinator handoff |
-| `PUT` | `/api/v1/jobs/{job_id}/halt` | Stop an active job (owner/admin only) |
-| `DELETE` | `/api/v1/jobs/{job_id}` | Delete a job and its event logs (owner/admin only) |
-| `GET` | `/api/v1/jobs/{job_id}/results` | List result artifacts for a job |
-| `GET` | `/api/v1/jobs/{job_id}/download` | Stream master stitched deliverable ZIP |
-| `GET` | `/api/v1/jobs/{job_id}/report.json` | Download full JSON execution report |
-| `GET` | `/api/v1/training/starter_model.py` | Download custom PyTorch `model.py` template |
-| `POST` | `/api/v1/workers/register` | Register a compute node and capabilities (Worker auth) |
-| `POST` | `/api/v1/workers/{worker_id}/heartbeat` | Renew 15-second Redis worker lease (Worker auth) |
-| `GET` | `/api/v1/workers` | List cluster workers and live online/offline status |
-| `GET` | `/api/v1/network-info` | Detect Master LAN/Tailscale IP for remote worker commands |
-
----
-
 ## Project Folder Structure
 
 ```text
@@ -341,11 +283,9 @@ DaeMon/
 ├── docker-compose.prod.yml         # Full production Compose stack (Nginx, Dashboard, API, Coordinator, Infra)
 ├── deploy/nginx.conf               # Reverse proxy config with streaming buffer rules & forwarded IP headers
 ├── .env.example                    # Environment configuration template (never commit real .env)
-├── pyrefly.toml                    # Pyrefly IDE static checker configuration
 ├── start.bat                       # Shortcut launcher calling start_grid.bat
 ├── start_grid.bat                  # Master launcher: venv verify, Docker, API (:8000), Coordinator (:8001), UI (:5555)
 ├── start_worker.bat                # Native Windows worker launcher
-├── DEPLOYMENT_PLAN.md              # Step-by-step $0 global deployment blueprint
 ├── README.md                       # Project documentation
 │
 ├── orchestrator/                   # Control Plane Microservices
