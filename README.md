@@ -2,462 +2,394 @@
 
 <div align="center">
 
-![DaeMon Banner](https://img.shields.io/badge/DaeMon-Distributed%20Compute%20Grid-0052CC?style=for-the-badge&logo=docker&logoColor=white)
+![DaeMon](https://img.shields.io/badge/DaeMon-Distributed%20Compute%20Grid-0052CC?style=for-the-badge&logo=docker&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)
-![Next.js 15](https://img.shields.io/badge/Next.js%2015-000000?style=for-the-badge&logo=next.js&logoColor=white)
-![NVIDIA CUDA](https://img.shields.io/badge/CUDA%2012.4-76B900?style=for-the-badge&logo=nvidia&logoColor=white)
+![Next.js 16](https://img.shields.io/badge/Next.js%2016-000000?style=for-the-badge&logo=next.js&logoColor=white)
+![PyTorch CUDA](https://img.shields.io/badge/PyTorch%20CUDA%2012.4-EE4C2C?style=for-the-badge&logo=pytorch&logoColor=white)
 ![RabbitMQ](https://img.shields.io/badge/RabbitMQ-FF6600?style=for-the-badge&logo=rabbitmq&logoColor=white)
 ![MinIO](https://img.shields.io/badge/MinIO%20S3-C72C48?style=for-the-badge&logo=minio&logoColor=white)
-![MongoDB](https://img.shields.io/badge/MongoDB-47A248?style=for-the-badge&logo=mongodb&logoColor=white)
-![Redis](https://img.shields.io/badge/Redis-DC382D?style=for-the-badge&logo=redis&logoColor=white)
 
-**A Frictionless, Containerized Distributed Compute Grid for Volunteer Resource Aggregation**
-
-*Aggregate idle consumer laptops, enterprise workstations, and edge GPUs into an ultra-low-latency, fault-tolerant parallel computing powerhouse at near-zero incremental infrastructure cost.*
+**Share CPU and GPU power across multiple laptops or PCs to clean datasets and train AI models together.**
 
 </div>
 
 ---
 
-## 📑 Table of Contents
-1. [Project Overview & Motivation](#-project-overview--motivation)
-2. [Key Architectural Innovations](#-key-architectural-innovations)
-3. [System Architecture Diagram](#-system-architecture-diagram)
-4. [Subsystem Breakdown](#-subsystem-breakdown)
-5. [End-to-End Execution Lifecycle](#-end-to-end-execution-lifecycle)
-6. [Hardware Acceleration (GPU vs. CPU)](#-hardware-acceleration-gpu-vs-cpu)
-7. [Supported Workload Types (Polymorphic Engine)](#-supported-workload-types-polymorphic-engine)
-8. [Quick Start (1-Click Run)](#-quick-start-1-click-run)
-9. [Manual Step-by-Step Installation](#-manual-step-by-step-installation)
-10. [Volunteer Worker Onboarding (Docker & Local)](#-volunteer-worker-onboarding-docker--local)
-11. [Generating Test Datasets & Payloads](#-generating-test-datasets--payloads)
-12. [API Reference & Message Contracts](#-api-reference--message-contracts)
-13. [Repository File Structure](#-repository-file-structure)
-14. [Academic Research Context](#-academic-research-context)
+## Contents
+
+1. [What DaeMon Does](#what-daemon-does)
+2. [How It Works (Simple Overview)](#how-it-works-simple-overview)
+3. [Architecture Diagram](#architecture-diagram)
+4. [Supported Job Types](#supported-job-types)
+5. [Quick Start on Master PC (Windows)](#quick-start-on-master-pc-windows)
+6. [Connecting Worker PCs (Same PC or Across Network)](#connecting-worker-pcs-same-pc-or-across-network)
+7. [How Model Training Works](#how-model-training-works)
+8. [Manual Setup (Step by Step)](#manual-setup-step-by-step)
+9. [Test Data & Automated Tests](#test-data--automated-tests)
+10. [API Endpoints](#api-endpoints)
+11. [Project Folder Structure](#project-folder-structure)
+12. [Academic Project Info](#academic-project-info)
 
 ---
 
-## 💡 Project Overview & Motivation
+## What DaeMon Does
 
-Modern computational workloads—such as high-resolution image processing, computer vision, scientific matrix multiplication, and cryptographic searches—demand immense computing power. Traditionally, researchers and developers turn to hyperscale commercial clouds (AWS, GCP, Azure), which incur steep hourly virtual machine and GPU charges, egress tariffs, and vendor lock-in.
+Big data cleaning and AI model training take a long time on a single laptop. Cloud GPUs cost money per hour. At the same time, friends, teammates, or lab PCs often have idle CPUs and GPUs sitting unused.
 
-Paradoxically, **billions of gigacycles of compute capacity sit idle** across personal laptops, academic computer laboratories, and local edge devices, which typically operate at less than **15%–20% average utilization**.
+**DaeMon** lets one **Master PC** split a big job into small pieces, send those pieces to connected **Worker PCs** (over your local Wi-Fi/LAN or Tailscale), and combine the finished pieces back into one final file.
 
-**DaeMon** bridges this divide by providing:
-- **Volunteer Computing Without Friction:** Volunteers can join the grid using a single copy-paste Docker command or Python daemon script without manual dependency setup.
-- **Interactive Turnaround Time:** Unlike legacy volunteer grids (e.g., BOINC) that operate on coarse batch pull horizons (hours or days), DaeMon achieves **sub-second task dispatch** and real-time execution tracking.
-- **Enterprise-Grade Fault Tolerance:** Dynamic edge node churn (laptops closing, network dropouts) is automatically resolved via sub-15-second failover recovery loops.
-
----
-
-## ⚡ Key Architectural Innovations
-
-### 1. Active-Push Scheduling vs. Passive Pull
-Legacy volunteer computing systems rely on clients periodically polling a central server over HTTP. DaeMon flips this model: the FastAPI Master evaluates registered, idle workers and **actively pushes** targeted micro-task manifests directly to dedicated AMQP routing queues in RabbitMQ with `prefetch_count=1`. This eliminates polling latencies and delivers immediate responsiveness.
-
-### 2. Decoupled Control and Data Planes
-Passing multi-megabyte binary images or matrices through a message broker causes memory exhaustion, buffer bloat, and broker crashes. DaeMon cleanly decouples:
-- **Control Plane:** Lightweight JSON task manifests (~1–2 KB) pass through **RabbitMQ**.
-- **Data Plane:** Heavy binary payloads (ZIPs, tensors, raw images) are staged directly in **MinIO S3 Object Storage**. Workers stream data directly via HTTP/2 using presigned URLs, completely bypassing the message queue.
-
-### 3. Sub-15-Second Churn Resilience & Heartbeat Leasing
-Consumer devices disconnect unpredictably. Instead of heavy consensus protocols (Raft/Paxos/etcd) or conservative 300-second eviction timeouts (Kubernetes), DaeMon utilizes an **ephemeral sliding-window Redis TTL lease model**:
-- Workers transmit heartbeats every **5 seconds**.
-- Redis maintains a lease key with a **15-second TTL**.
-- If a node drops out, the lease expires, the node is marked `OFFLINE`, and orphaned in-progress tasks are atomically requeued and pushed to healthy nodes with zero data loss.
-
-### 4. Hermetic Docker Sandboxing & GPU Acceleration
-Workers execute tasks inside isolated Docker containers governed by Linux `cgroups v2` resource quotas (capping CPU shares and RAM). For nodes with NVIDIA GPUs, workers compile and execute CUDA kernels using **CuPy**; for CPU-only nodes, execution automatically falls back to vectorized **NumPy** routines.
+Main benefits:
+- **Simple to join:** A teammate only runs one Docker command on their PC. No complex manual setup is needed on their machine.
+- **Live updates:** You can watch progress bars, logs, GPU/CPU usage, and training loss charts update in real time on the web dashboard.
+- **Fault tolerant:** Workers send a heartbeat every 5 seconds. If a teammate closes their laptop or disconnects, the Master notices within 15 seconds and automatically gives that piece to another active worker.
 
 ---
 
-## 🏗️ System Architecture Diagram
+## How It Works (Simple Overview)
+
+DaeMon has 4 main parts:
+
+1. **Web Dashboard (`dashboard/`, port `5555`):**
+   A Warm Amber Studio Next.js web UI starting with a showcase home page at `/` and a top-right Profile switcher (`admin` / `admin` to open the **Orchestrator** console, or direct **Worker** access with no password needed). On smaller phone screens, a friendly notice asks you to open the compute console on a laptop or desktop computer. Inside the Orchestrator, a Compact Deploy modal gives you drag-and-drop dataset uploads (with Advanced Settings tucked away by default), and a 3-Tab Job Inspector (`Overview & Metrics`, `Live Logs`, and `Output & Preview`) lets you track progress, inspect charts/previews, and download final results.
+2. **Master Orchestrator (`orchestrator/`, port `8000`):**
+   A FastAPI server that splits your uploaded file into chunks, tracks progress in MongoDB and Redis, merges results (or averages PyTorch weights across rounds), and serves downloads.
+3. **Storage and Queue (`docker-compose.yml`):**
+   - **MinIO (`9090` / `9091`):** Stores large uploaded files, data chunks, and output files.
+   - **RabbitMQ (`5672` / `15672`):** Sends small task messages to available workers (`prefetch_count=1`).
+   - **MongoDB (`27017`):** Saves job details, rules, logs, and round metrics.
+   - **Redis (`6379`):** Tracks live worker heartbeats with a 15-second expiry timer.
+4. **Worker Containers (`worker/`):**
+   Docker containers that pull chunks from MinIO, process them on GPU or CPU, and upload finished chunks back to MinIO.
+
+---
+
+## Architecture Diagram
 
 ```mermaid
 flowchart TD
-    %% Actors
-    Admin([Administrator / Researcher])
-    Volunteer([Volunteer Compute Node])
+    Admin([Admin / Master PC])
+    Worker([Teammate / Worker PC])
 
-    %% UI & Control Plane
-    subgraph UI_Layer ["Client & Telemetry Layer"]
-        UI["Next.js 15+ Web Dashboard<br/>(Port: 5555)"]
-    end
+    UI["Web Dashboard (Next.js, Port 5555)"]
+    API["FastAPI Orchestrator (Port 8000)"]
+    Splitter["Splitter (Splits file into chunks)"]
+    Aggregator["Aggregator (Merges outputs / FedAvg)"]
+    Mongo[("MongoDB (Port 27017)")]
+    Redis[("Redis Heartbeats (Port 6379)")]
+    Rabbit[("RabbitMQ Queue (Port 5672)")]
+    MinIO[("MinIO Storage (Port 9090)")]
 
-    subgraph Orchestrator_Tier ["Master Orchestration Control Plane"]
-        FastAPI["FastAPI Orchestrator<br/>(Port: 8000)"]
-        Splitter["Task Partitioning Engine<br/>(Domain Decomposition)"]
-        Aggregator["State Aggregator & Stitcher"]
-        Mongo[("MongoDB<br/>Metadata & Jobs<br/>(Port: 27017)")]
-        Redis[("Redis<br/>Heartbeat Registry<br/>(Port: 6379)")]
-    end
+    W1["Worker Container (GPU / CUDA)"]
+    W2["Worker Container (CPU)"]
 
-    %% Messaging & Storage
-    subgraph Infra_Tier ["Decoupled Messaging & Storage Planes"]
-        RabbitMQ[("RabbitMQ Broker<br/>AMQP: 5672 | UI: 15672")]
-        MinIO[("MinIO Object Storage<br/>S3 API: 9090 | Console: 9091")]
-    end
+    Admin -->|1. Upload file and settings| UI
+    UI -->|2. Send job request| API
+    API -->|3. Save job info| Mongo
+    API -->|4. Store raw upload| MinIO
+    API -->|5. Split into chunks| Splitter
+    Splitter -->|6. Queue chunk tasks| Rabbit
 
-    %% Worker Plane
-    subgraph Worker_Tier ["Distributed Worker Execution Plane"]
-        W_GPU["Worker Node 1 (GPU)<br/>CUDA 12.4 + CuPy Kernel"]
-        W_CPU["Worker Node 2 (CPU)<br/>Vectorized NumPy Engine"]
-    end
+    Worker -->|Run docker command| W1
+    W1 -->|Heartbeat every 5s| API
+    API -->|Refresh 15s TTL| Redis
 
-    %% Flow Connections
-    Admin -->|1. Uploads Payload & Config| UI
-    UI -->|2. Multipart REST API| FastAPI
-    FastAPI -->|3. Save Initial State| Mongo
-    FastAPI -->|4. Stage Raw Payload ZIP| MinIO
-    FastAPI -->|5. Partition into Micro-Tasks| Splitter
-    Splitter -->|6. Push JSON Task Manifests| RabbitMQ
+    Rabbit -->|7. Push task| W1
+    Rabbit -->|7. Push task| W2
 
-    Volunteer -->|One-Line Docker Run| W_GPU
-    W_GPU -->|Register Specs & Heartbeat| FastAPI
-    FastAPI -->|Write Ephemeral Lease TTL| Redis
+    W1 <-->|8. Download chunk and upload result| MinIO
+    W2 <-->|8. Download chunk and upload result| MinIO
 
-    RabbitMQ -.->|7. Active Push Task| W_GPU
-    RabbitMQ -.->|7. Active Push Task| W_CPU
+    W1 -->|9. Report progress and metrics| API
+    W2 -->|9. Report progress and metrics| API
+    API -->|10. Live logs and progress| UI
 
-    W_GPU <-->|8. Stream Chunk & Upload Artifact| MinIO
-    W_CPU <-->|8. Stream Chunk & Upload Artifact| MinIO
-
-    W_GPU -->|9. Task Complete & Event Stream| FastAPI
-    W_CPU -->|9. Task Complete & Event Stream| FastAPI
-    FastAPI -->|10. Real-time Progress & Event Log| UI
-
-    Aggregator -->|11. Verify & Stitch Chunks| MinIO
-    UI -->|12. Stream Final Downloadable ZIP| Admin
+    Aggregator -->|11. Merge chunks / average weights| MinIO
+    UI -->|12. Download final ZIP or JSON| Admin
 ```
 
 ---
 
-## 🧩 Subsystem Breakdown
+## Supported Job Types
 
-### 1. Master Orchestrator (`/orchestrator`)
-The brain of the system, implemented in **FastAPI** (Python 3.10+):
-- **Task Partitioning (`core/splitter.py`):** Decomposes monolithic tasks into $N$ atomic micro-tasks with assigned chunk indices, MinIO storage pointers, and hardware constraints (`compute_mode`: `any`, `gpu_only`, or `cpu_only`).
-- **State Aggregator (`core/aggregator.py`):** Monitors completed task queues, verifies output checksums, and coordinates final artifact assembly.
-- **Event Logging Engine (`api/routes.py`):** Captures granular execution events from both orchestrator and worker nodes, exposing endpoints for real-time dashboard terminal streaming.
-- **REST Endpoints:** Handles job uploads, cancellations, worker registrations, password-protected job verification, and result streaming.
-
-### 2. Worker Daemon (`/worker`)
-The execution engine that runs headlessly on volunteer machines:
-- **Hardware Probing (`main.py`):** At startup, runs an active CUDA smoke-test (allocating and computing on device tensors). Detects GPU model, VRAM capacity, and driver version.
-- **Task Consumer (`consumer.py`):** Listens to dedicated RabbitMQ queues (`prefetch_count=1`), verifies compute eligibility, and reports live progress back to the master.
-- **Dynamic Demotion:** If a GPU kernel fails or encounters an unexpected CUDA exception, the node dynamically demotes itself to CPU mode to prevent claiming subsequent `gpu_only` tasks.
-
-### 3. Object Storage & Message Broker
-- **MinIO S3:** Self-hosted high-throughput object storage mapped to local disk storage (`D:\Daemon_Minio_Data`). Eliminates cloud storage fees.
-- **RabbitMQ:** Enterprise AMQP message broker with persistent queues and guaranteed delivery.
-- **Redis:** Sub-millisecond in-memory cache for sliding-window worker heartbeat leases.
-- **MongoDB:** Flexible document store persisting polymorphic job schemas, execution timelines, and worker metadata.
-
-### 4. Real-Time Command Dashboard (`/dashboard`)
-A **Next.js 15+ (App Router)** and **Tailwind CSS** control center:
-- **Role Gateway (`/role-select`):** Switch between Grid Admin (Orchestrator) and Volunteer Worker modes.
-- **Orchestrator Control Center (`/orchestrator`):** Submit jobs, view aggregate cluster compute power, monitor active jobs, halt jobs, and download final results.
-- **Live Terminal Feed (`/orchestrator/job/[id]`):** Streaming event terminal displaying chunk pickup, execution durations, hardware tags (`[GPU: RTX 3060]`), and progress percentages.
-- **Worker View (`/worker`):** Node hardware status, assigned pool, active tasks, and copy-paste onboarding snippets.
-
----
-
-## 🔄 End-to-End Execution Lifecycle
-
-```text
-[1. Job Submit] ───► [2. Stage MinIO] ───► [3. Partition Splitter] ───► [4. RabbitMQ Push]
-                                                                                │
-                                                                                ▼
-[8. Download ZIP] ◄── [7. 100% Complete] ◄── [6. Progress Ack] ◄── [5. Worker Compute]
-```
-
-1. **Job Submission:** The Admin selects job type (Image / Math / Crypto), uploads `payload.zip`, selects target pool (`public_pool`), and sets compute mode.
-2. **Staging:** Orchestrator streams `payload.zip` directly to MinIO and writes a `processing` document into MongoDB.
-3. **Partitioning:** `TaskSplitter` breaks the job into $N$ micro-task manifests carrying metadata and MinIO URLs.
-4. **Active Push:** Manifests are published to RabbitMQ.
-5. **Worker Execution:** Available workers claim tasks, download their specific chunk slice from MinIO, execute through the appropriate strategy on GPU or CPU, and upload result artifacts (`edges_...`, `enhanced_...`, or JSON results) back to MinIO.
-6. **Progress Acknowledgment:** The worker calls `/api/v1/jobs/{job_id}/task_complete`, incrementing the database counter and emitting real-time event logs.
-7. **Job Completion:** Once progress hits 100%, the job is marked `completed`.
-8. **Result Download:** The UI transforms the progress indicator into a green **"Download Results ZIP"** button, streaming all combined results to the client.
-
----
-
-## 🚀 Hardware Acceleration (GPU vs. CPU)
-
-DaeMon natively supports heterogeneous clusters containing mixed GPU and CPU hardware:
-
-```
-                  ┌────────────────────────────────┐
-                  │ Task Received by Worker Daemon │
-                  └───────────────┬────────────────┘
-                                  ▼
-                    Is task marked 'gpu_only'?
-                                  │
-                    ┌─────────────┴─────────────┐
-                    │ YES                       │ NO
-                    ▼                           ▼
-            Does node have CUDA?        Is GPU available?
-            ┌───────┴───────┐           ┌───────┴───────┐
-            │ YES           │ NO        │ YES           │ NO
-            ▼               ▼           ▼               ▼
-      Execute CuPy     NACK & Requeue Execute CuPy Execute NumPy
-      CUDA Kernel      for GPU node   CUDA Kernel  Vectorized CPU
-```
-
-- **GPU Acceleration (CuPy):** Compiles 2D spatial convolution kernels directly into CUDA machine code. Executes edge detection and contrast enhancement entirely in GPU VRAM with zero host CPU intervention.
-- **CPU Fallback (NumPy):** For machines without dedicated GPUs, tasks run using vectorized BLAS/NumPy CPU operations.
-- **Compute Modes Available During Job Submission:**
-  - `any` (Hybrid): Work is distributed across both GPU and CPU workers.
-  - `gpu_only`: Tasks are strictly routed to CUDA-enabled GPU nodes. CPU nodes automatically skip and requeue these tasks.
-  - `cpu_only`: Forces lightweight CPU execution.
-
----
-
-## 🔬 Supported Workload Types (Polymorphic Engine)
-
-| Workload Type | Strategy File | Description & Math Operation | Primary Device |
+| Job Type | What It Does | Runs On | Final Output |
 | :--- | :--- | :--- | :--- |
-| **Image Processing** | `worker/strategies/image_processing.py` | 2D Spatial Sobel Convolution ($G = \sqrt{G_x^2 + G_y^2}$) with 1-pixel boundary overlap padding + Contrast Enhancement. | **NVIDIA CUDA (CuPy)** / CPU (NumPy) |
-| **Distributed Math** | `worker/strategies/dummy_math.py` | Distributed block matrix multiplication sub-block dot products ($C_{ij} = \sum A_{im} \cdot B_{mj}$) and Monte Carlo numerical simulations. | **CPU (NumPy / BLAS)** |
-| **Cryptographic Search** | In Development | Parallel SHA-256 pre-image discovery and proof-of-work nonce search over partitioned keyspace sub-intervals with early-termination abort signals. | **CPU / GPU** |
+| **Structured CSV Cleaning** | Cleans messy `.csv` files: fixes column headers, removes duplicate rows, clears null placeholders, masks emails/phones/cards, and normalizes dates. | GPU (CuPy) or CPU (NumPy) | `cleaned_master_{job_id}.csv` + audit report ZIP |
+| **Unstructured Text / JSONL Cleaning** | Cleans `.jsonl`, `.ndjson`, `.txt`, `.md`, `.html`, or `.zip` text files for LLM/RAG prep: strips HTML, removes cookie/nav boilerplate, fixes Unicode, removes short/noisy junk, masks PII/secrets, and removes duplicate documents across chunks. | CPU (Python stdlib) | `cleaned_corpus_{job_id}.jsonl` + audit report ZIP |
+| **Model Training (Distributed GPU)** | Trains PyTorch neural networks across worker GPUs over multiple rounds using Federated Averaging (FedAvg). Supports Built-in Presets (no code) or your own `model.py`. | NVIDIA GPU (`torch.cuda`) with CPU fallback in Hybrid mode | `model.pt` + `preprocessor.json` (Preset) or `trained_weights.pt` (Custom) + `training_report.json` |
+| **Image Processing** | Applies Sobel edge detection and contrast enhancement to images inside `.zip`. | GPU (CuPy) or CPU (NumPy) | Processed images ZIP |
 
 ---
 
-## ⚡ Quick Start (1-Click Run)
+## Quick Start on Master PC (Windows)
 
-The fastest way to boot up the entire grid (Docker Infrastructure, FastAPI Orchestrator, and Next.js Dashboard) on Windows:
+Run one command from the project root folder:
 
-```bash
-# Double-click or run from PowerShell at the repository root:
-.\start_grid.bat
+```cmd
+start.bat
 ```
 
-> **Note:** The script starts the UI on **Port 5555** to avoid the common Windows Hyper-V port exclusion bug on port 3000. It will automatically launch Google Chrome to `http://localhost:5555`.
+(`start.bat` launches `start_grid.bat`.)
+
+What `start_grid.bat` automatically does for you:
+1. Checks for a Python virtual environment (`venv\` or `orchestrator\venv\`). If none exists, it creates `orchestrator\venv\` and activates it.
+2. Checks **every package** listed in `orchestrator\requirements.txt` (including `torch`, `numpy`, `fastapi`, `Pillow`, etc.) inside that `venv`.
+3. If any package is missing, it installs them into the active `venv` and re-verifies all packages before continuing.
+4. Checks that Docker Desktop is running and starts RabbitMQ, Redis, MongoDB, and MinIO via `docker-compose up -d`.
+5. Starts the **FastAPI Orchestrator** on port `8000` inside the verified `venv`.
+6. Installs dashboard npm packages (if missing) and starts the **Next.js Dashboard** on port `5555`, then opens `http://localhost:5555` in your browser.
 
 ---
 
-## 🛠️ Manual Step-by-Step Installation
+## Connecting Worker PCs (Same PC or Across Network)
 
-If you prefer starting each service individually:
+DaeMon uses two worker Docker images so regular cleaning jobs stay small and fast while PyTorch stays isolated for AI training:
+
+| Task Type | Docker Image | Dockerfile | Build Command |
+| :--- | :--- | :--- | :--- |
+| CSV, Text, Image | `daemon-worker` | `worker/Dockerfile` | `docker build -t daemon-worker ./worker` |
+| Distributed GPU Model Training | `daemon-worker-train` | `worker/Dockerfile.train` | `docker build -f worker/Dockerfile.train -t daemon-worker-train ./worker` |
+
+Note: You can also copy the exact `docker build` and `docker run` commands directly from `/worker` or `/worker/job/[id]` in the Dashboard.
+
+### Option 1: Worker on the Same PC as Master
+
+```powershell
+# For CSV / Text / Image (with GPU):
+docker run --rm -it --gpus all --add-host=host.docker.internal:host-gateway -e POOL_ID="public_pool" daemon-worker
+
+# For CSV / Text / Image (CPU only):
+docker run --rm -it --add-host=host.docker.internal:host-gateway -e POOL_ID="public_pool" -e FORCE_CPU=1 daemon-worker
+
+# For Distributed Model Training (PyTorch GPU):
+docker run --rm -it --gpus all --add-host=host.docker.internal:host-gateway -e POOL_ID="public_pool" daemon-worker-train
+```
+
+### Option 2: Worker on a Friend's PC (LAN or Tailscale)
+
+On a teammate's PC:
+1. They only need to clone the repo and build the worker image (`daemon-worker` or `daemon-worker-train`). They should **not** run `start_grid.bat` or `docker-compose up`.
+2. On the **Master PC**, allow inbound TCP ports `8000` (API), `5672` (RabbitMQ), and `9090` (MinIO) in Windows Firewall.
+3. Connect both PCs on the same Wi-Fi/LAN or Tailscale network, replace `<MASTER_IP>` with the Master PC's IP, and run:
+
+```powershell
+# Training worker with NVIDIA GPU:
+docker run --rm -it --gpus all -e ORCHESTRATOR_URL="http://<MASTER_IP>:8000" -e RABBITMQ_URL="amqp://guest:guest@<MASTER_IP>:5672/" -e MINIO_URL="http://<MASTER_IP>:9090" -e POOL_ID="public_pool" daemon-worker-train
+
+# General cleaning/compute worker (CPU-only laptop):
+docker run --rm -it -e ORCHESTRATOR_URL="http://<MASTER_IP>:8000" -e RABBITMQ_URL="amqp://guest:guest@<MASTER_IP>:5672/" -e MINIO_URL="http://<MASTER_IP>:9090" -e POOL_ID="public_pool" -e FORCE_CPU=1 daemon-worker
+```
+
+If you submit a job to `Private_cluster_01`, set `-e POOL_ID="private_cluster_01"`.
+
+### Option 3: Native Python Worker (Windows Host Only)
+
+If you want to run a non-Docker local worker directly on Windows:
+
+```cmd
+start_worker.bat
+```
+
+---
+
+## How Model Training Works
+
+DaeMon trains PyTorch models across multiple workers using **Federated Averaging (FedAvg)**:
+1. The Master splits your dataset into balanced shards and holds out 15% of Preset datasets on the Master for validation.
+2. In **Round 1**, each connected GPU worker downloads a shard, trains locally for `local_epochs`, and sends updated weights (`weights_chunk_*.pt`) + loss/accuracy metrics back.
+3. The Master safely averages the model weights on CPU (`FedAvgCoordinator`), computes validation metrics for Preset models, and sends the updated global weights out for **Round 2**, continuing up to your configured number of rounds.
+4. If a GPU runs out of memory (for example on a 4 GB laptop GPU), the worker automatically cuts batch size in half down to 4 before falling back to CPU (when allowed).
+5. You can monitor live round loss/accuracy charts on `/orchestrator/job/[id]` and download `Download JSON` or `Download ZIP`.
+
+### Mode 1: Built-in Presets (No Code Needed)
+Choose **Built-in Presets** in the New Job form and pick one of:
+- **Tabular Classifier (MLP)** — `.csv` files with a category target column
+- **Tabular Regressor (MLP)** — `.csv` files with a numeric target column
+- **Text Classifier (CNN)** — `.jsonl`, `.ndjson`, or `.txt` files with text and label fields
+- **Image Classifier (CNN)** — `.zip` containing class folders of images
+
+Download ZIP gives: `model.pt`, `preprocessor.json`, and `training_report.json`.
+
+### Mode 2: Custom `model.py` Upload
+Choose **Custom model.py** in the New Job form:
+1. Click **Download Starter model.py** to get a ready-to-edit PyTorch template implementing `build_model` and `train_shard`.
+2. Custom scripts are checked by an AST safety sandbox (no dangerous imports like `os`, `sys`, `subprocess`, or `eval`) and must be submitted to **Private_cluster_01** or with an **Access Password** (anonymous `public_pool` custom code uploads are blocked).
+3. Download ZIP gives: `trained_weights.pt` and `training_report.json`.
+
+---
+
+## Manual Setup (Step by Step)
+
+If you prefer launching each service yourself instead of `start_grid.bat`:
 
 ### 1. Prerequisites
-- [Docker Desktop](https://www.docker.com/products/docker-desktop/) installed and running.
-- Python 3.10 or 3.11 installed.
-- Node.js 18+ and npm installed.
-- (Optional for GPU workers) NVIDIA Driver 550+ and CUDA 12.x.
+- Docker Desktop running
+- Python 3.10+
+- Node.js 18+ and npm
+- (Optional for GPU workers) NVIDIA GPU drivers + CUDA support in Docker
 
-### 2. Boot Up the Infrastructure
-Spin up RabbitMQ, Redis, MongoDB, and MinIO:
+### 2. Start Infrastructure
 ```bash
 docker-compose up -d
 ```
 
-Verify that all 4 containers are healthy:
-```bash
-docker ps
-```
-
-| Service | Port | Management URL / Credentials |
+| Service | Port | Web UI / Default Login |
 | :--- | :--- | :--- |
-| **RabbitMQ** | `5672` (AMQP), `15672` (Web UI) | `http://localhost:15672` (user: `guest` / pass: `guest`) |
-| **MinIO** | `9090` (API), `9091` (Console) | `http://localhost:9091` (user: `Gaurav` / pass: `password123`) |
-| **MongoDB** | `27017` | Standard Mongo connection: `mongodb://localhost:27017` |
-| **Redis** | `6379` | In-memory key store |
+| **RabbitMQ** | `5672`, `15672` | `http://localhost:15672` (`guest` / `guest`) |
+| **MinIO** | `9090` (API), `9091` (UI) | `http://localhost:9091` (`Gaurav` / `password123`) |
+| **MongoDB** | `27017` | `mongodb://localhost:27017` |
+| **Redis** | `6379` | In-memory cache |
 
-### 3. Start the FastAPI Orchestrator
-Open a new terminal:
-```bash
+### 3. Start FastAPI Orchestrator
+```powershell
 cd orchestrator
 python -m venv venv
-# Windows:
 .\venv\Scripts\Activate.ps1
-# Linux/macOS:
-source venv/bin/activate
-
 pip install -r requirements.txt
-python -m uvicorn main:app --reload --port 8000
+python -m uvicorn main:app --reload --host 0.0.0.0 --port 8000
 ```
-Backend API will be online at: `http://localhost:8000` (Swagger docs at `http://localhost:8000/docs`).
+API docs: `http://localhost:8000/docs`
 
-### 4. Start the Next.js Dashboard
-Open a new terminal:
-```bash
+### 4. Start Next.js Dashboard
+```powershell
 cd dashboard
 npm install
 npm run dev -- -p 5555
 ```
-Visit `http://localhost:5555` in your browser.
+Dashboard: `http://localhost:5555`
 
 ---
 
-## 💻 Volunteer Worker Onboarding (Docker & Local)
+## Test Data & Automated Tests
 
-You can run worker nodes either natively via Python or containerized via Docker.
+Generate sample test datasets from the repository root:
 
-### Option A: Containerized via Docker (Recommended for Volunteers)
+```powershell
+# Dirty CSV benchmark (~50 MB with duplicates, PII, and missing-value placeholders)
+python generate_dirty_csv.py
 
-#### With NVIDIA GPU Acceleration (CUDA):
-```bash
-docker run --rm -it --gpus all \
-  -e ORCHESTRATOR_URL="http://host.docker.internal:8000" \
-  -e RABBITMQ_URL="amqp://guest:guest@host.docker.internal:5672/" \
-  -e MINIO_URL="http://host.docker.internal:9090" \
-  -e POOL_ID="public_pool" \
-  daemon-worker
-```
+# Dirty unstructured text / JSONL corpus
+python generate_dirty_text.py --docs 1000 --output datasets/sample_dirty_text.jsonl --format jsonl
+python generate_dirty_text.py --docs 200 --output datasets/sample_dirty_text.txt --format txt
 
-#### In CPU-Only Mode:
-```bash
-docker run --rm -it \
-  -e ORCHESTRATOR_URL="http://host.docker.internal:8000" \
-  -e RABBITMQ_URL="amqp://guest:guest@host.docker.internal:5672/" \
-  -e MINIO_URL="http://host.docker.internal:9090" \
-  -e POOL_ID="public_pool" \
-  -e FORCE_CPU=1 \
-  daemon-worker
-```
-
-### Option B: Running Natively on Host Python
-```bash
-cd worker
-python -m venv venv
-.\venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-
-# Run worker daemon
-python main.py
-```
-
----
-
-## 🧪 Generating Test Datasets & Payloads
-
-Pre-built dataset generator scripts are located in the repository root:
-
-```bash
-# 1. Generate 10 sample images and package into payload.zip
+# Sample image archive payload for Image Processing
 python generate_test_images.py
-
-# 2. Generate 10 numerical matrix partitions into math_payload.zip
-python generate_math_payload.py
-
-# 3. Generate 10 SHA-256 keyspace slices into crypto_payload.zip
-python generate_crypto_payload.py
 ```
 
-### Testing a Job via the Dashboard:
-1. Navigate to `http://localhost:5555/orchestrator`.
-2. Click **"Submit New Job"**.
-3. Choose **Job Type** (e.g., `Image Processing`), select **Compute Mode** (`Hybrid`, `GPU Only`, or `CPU Only`), and set **Pool ID** (`public_pool`).
-4. Attach `payload.zip` and click **Submit**.
-5. Watch the real-time progress bar tick up and monitor the live terminal log as workers process chunks!
+Run the automated test suite and frontend build check:
+
+```powershell
+# Backend, AST sandbox, worker strategies, FedAvg, production, and workload tests (111 tests)
+python -m pytest tests/ -q
+# Or run with verbose test names:
+python -m pytest tests/ -v
+
+# Dashboard TypeScript, ESLint, and Next.js production build checks
+cd dashboard; npx tsc --noEmit; npx eslint src --max-warnings=0; npm run build
+```
 
 ---
 
-## 📡 API Reference & Message Contracts
+## API Endpoints
 
-### Core REST Endpoints
+All endpoints are served under `http://localhost:8000/api/v1`:
 
-| Method | Endpoint | Description |
+| Method | Endpoint | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/api/v1/jobs` | Lists all active and completed jobs. |
-| `POST` | `/api/v1/jobs/upload_and_submit` | Multipart form submission: uploads raw payload to MinIO, slices tasks, and publishes to RabbitMQ. |
-| `GET` | `/api/v1/jobs/{job_id}` | Retrieves detailed status, progress, and metadata for a specific job. |
-| `PUT` | `/api/v1/jobs/{job_id}/halt` | Halts execution of an in-progress job. |
-| `DELETE` | `/api/v1/jobs/{job_id}` | Deletes job record and associated event logs. |
-| `POST` | `/api/v1/jobs/{job_id}/task_complete`| Called by workers upon finishing a chunk to atomically increment progress. |
-| `GET` | `/api/v1/jobs/{job_id}/events` | Returns real-time event logs for dashboard streaming (`?after=<iso_timestamp>`). |
-| `GET` | `/api/v1/jobs/{job_id}/results` | Lists processed output files stored in MinIO. |
-| `GET` | `/api/v1/jobs/{job_id}/download` | Packages all result artifacts into an in-memory ZIP and streams download to user. |
-| `POST` | `/api/v1/workers/register` | Registers a worker node, recording CPU, GPU, and VRAM specifications. |
-
-### RabbitMQ Task Manifest Schema (Orchestrator ➔ Worker)
-```json
-{
-  "task_id": "job-1042-task-a1b2c3",
-  "job_id": "job-1042",
-  "job_type": "image",
-  "raw_data_url": "minio://daemon-jobs/job-1042/payload.zip",
-  "chunk_index": 0,
-  "total_chunks": 10,
-  "compute_mode": "any",
-  "parameters": {
-    "max_workers": 10
-  }
-}
-```
+| `GET` | `/api/v1/jobs` | List all jobs |
+| `POST` | `/api/v1/jobs/upload_and_submit` | Upload dataset (and optional `model.py`), partition chunks, and queue tasks |
+| `POST` | `/api/v1/jobs/submit` | Submit a job referencing an existing storage key |
+| `POST` | `/api/v1/jobs/{job_id}/verify_password` | Verify access password for protected jobs |
+| `GET` | `/api/v1/jobs/{job_id}` | Get job status, progress, round history, audit summary, and worker metrics |
+| `GET` | `/api/v1/jobs/{job_id}/preview` | Get Dirty vs Clean text preview diffs and drop-reason counts |
+| `GET` | `/api/v1/jobs/{job_id}/events` | Stream job and worker logs (`?after=<iso_timestamp>`) |
+| `POST` | `/api/v1/jobs/{job_id}/events` | Append an execution event log |
+| `POST` | `/api/v1/jobs/{job_id}/task_complete` | Report chunk completion/metrics and trigger FedAvg or final stitching |
+| `PUT` | `/api/v1/jobs/{job_id}/halt` | Stop an active job |
+| `DELETE` | `/api/v1/jobs/{job_id}` | Delete a job and its logs |
+| `GET` | `/api/v1/jobs/{job_id}/results` | List generated output files in MinIO |
+| `GET` | `/api/v1/jobs/{job_id}/download` | Download final ZIP (`{job_id}_master_results.zip`) |
+| `GET` | `/api/v1/jobs/{job_id}/report.json` | Download full JSON execution report (`workers`, `round_history`, `gpus_used`, timing) |
+| `GET` | `/api/v1/training/starter_model.py` | Download the starter `model.py` template for custom PyTorch training |
+| `POST` | `/api/v1/workers/register` | Register a worker node and hardware/runtime capabilities |
+| `POST` | `/api/v1/workers/{worker_id}/heartbeat` | Refresh a worker's 15-second Redis lease |
+| `GET` | `/api/v1/workers` | List currently active workers |
+| `GET` | `/api/v1/network-info` | Return detected Master LAN/Tailscale IP for remote worker setup |
 
 ---
 
-## 📁 Repository File Structure
+## Project Folder Structure
 
 ```text
 DaeMon/
-├── docker-compose.yml              # Multi-container infrastructure definition (RabbitMQ, Redis, Mongo, MinIO)
-├── start_grid.bat                  # Automated 1-click batch startup script for Windows
-├── README.md                       # Comprehensive project documentation
-├── IMPLEMENTATION_PLAN.md          # Phased development master plan
-├── .gitignore                      # Git exclusion rules
+├── docker-compose.yml              # RabbitMQ, Redis, MongoDB, and MinIO services
+├── start.bat                       # Shortcut launcher calling start_grid.bat
+├── start_grid.bat                  # Master launcher: auto venv, full req verify, Docker, API, UI
+├── start_worker.bat                # Native Windows worker launcher
+├── README.md                       # Main project guide
 │
-├── orchestrator/                   # Backend Control Plane (FastAPI)
-│   ├── main.py                     # Application entry point, lifespan, CORS configuration
-│   ├── requirements.txt            # Python dependencies (fastapi, uvicorn, motor, boto3, pika)
-│   ├── api/
-│   │   └── routes.py               # REST endpoints for jobs, worker registry, events, downloads
+├── orchestrator/                   # FastAPI Master Control Plane
+│   ├── main.py                     # App startup and CORS setup
+│   ├── requirements.txt            # Master Python dependencies (including torch & Pillow)
+│   ├── api/routes.py               # REST routes for jobs, FedAvg, previews, reports, workers
 │   ├── core/
-│   │   ├── splitter.py             # Domain decomposition task partitioner
-│   │   └── aggregator.py           # Background state aggregator and chunk stitching logic
-│   ├── models/
-│   │   └── schemas.py              # Pydantic request and response models
-│   └── services/
-│       ├── database.py             # Async MongoDB client wrapper (motor)
-│       ├── rabbitmq.py             # Pika RabbitMQ connection and publisher
-│       └── storage.py              # MinIO S3 client wrapper (boto3)
+│   │   ├── ast_sandbox.py          # Custom model.py AST safety check and scoped open()
+│   │   ├── nn_presets.py           # 4 GB VRAM-safe PyTorch preset architectures
+│   │   ├── training_splitter.py    # Training dataset splitter + preprocessor.json + starter model.py
+│   │   ├── fedavg.py               # Sample-weighted Federated Averaging + CPU validation
+│   │   ├── csv_splitter.py         # CSV chunk splitter
+│   │   ├── text_splitter.py        # Text / JSONL / ZIP chunk splitter
+│   │   ├── splitter.py             # General payload splitter
+│   │   └── aggregator.py           # Final output merger and ZIP builder
+│   ├── models/schemas.py           # Pydantic API models
+│   └── services/                   # MongoDB, RabbitMQ, Redis, and MinIO wrappers
 │
-├── worker/                         # Headless Worker Execution Daemon
-│   ├── Dockerfile                  # CUDA 12.4 container definition with CuPy runtime
-│   ├── requirements.txt            # Python dependencies (pika, boto3, requests, cupy, pillow)
-│   ├── main.py                     # Startup sequence, CUDA smoke-test, orchestrator handshake
-│   ├── consumer.py                 # AMQP consumer loop, compute mode gating, event dispatch
-│   ├── storage.py                  # MinIO chunk downloader and result uploader
-│   └── strategies/                 # Polymorphic execution strategy plugins
-│       ├── image_processing.py     # Sobel convolution & contrast enhancement (CuPy GPU / NumPy CPU)
-│       └── dummy_math.py           # Distributed matrix multiplication & math simulations
+├── worker/                         # Distributed Worker Daemon
+│   ├── Dockerfile                  # CUDA 12.4 + CuPy worker image (daemon-worker)
+│   ├── Dockerfile.train            # PyTorch 2.5.1 + CUDA 12.4 training image (daemon-worker-train)
+│   ├── requirements.txt            # Base worker dependencies
+│   ├── requirements-train.txt      # Training worker extra dependencies
+│   ├── main.py                     # Hardware probe (torch.cuda / CuPy), capability registration, heartbeat
+│   ├── consumer.py                 # RabbitMQ consumer, GPU/CPU routing, telemetry reporting
+│   ├── storage.py                  # MinIO download/upload helpers
+│   └── strategies/
+│       ├── ast_sandbox.py          # Byte-identical sandbox validator & scoped open()
+│       ├── nn_presets.py           # Byte-identical PyTorch preset models
+│       ├── model_training.py       # Preset + custom model.py training loop with OOM batch halving
+│       ├── csv_cleaning.py         # CSV cleaning strategy
+│       ├── text_cleaning.py        # 6-stage unstructured text cleaning strategy
+│       └── image_processing.py     # Image edge detection & contrast strategy
 │
-├── dashboard/                      # Next.js 15+ Real-Time Web Telemetry Dashboard
-│   ├── package.json                # Dependencies (Next.js 15, React 19, Tailwind CSS, Lucide icons)
-│   ├── src/app/
-│   │   ├── layout.tsx              # Root HTML layout and ThemeProvider wrapper
-│   │   ├── globals.css             # Dark terminal design system and animations
-│   │   ├── page.tsx                # Automatic redirect to /role-select
-│   │   ├── role-select/page.tsx    # Multi-role login gateway (Admin vs. Worker)
-│   │   └── (dashboard)/
-│   │       ├── layout.tsx          # Dashboard shell with dynamic header and status badges
-│   │       ├── orchestrator/       # Admin control panel: metrics, active jobs, submit modal
-│   │       │   └── job/[id]/       # Real-time job inspection with live streaming terminal
-│   │       └── worker/             # Volunteer worker dashboard and execution feeds
-│   │           └── job/[id]/       # Worker-specific live task view
+├── dashboard/                      # Next.js 16 + Tailwind CSS Web UI (Warm Amber Studio)
+│   └── src/app/
+│       ├── page.tsx                # Showcase landing page and 3-step overview
+│       ├── role-select/page.tsx    # Choose Orchestrator or Worker view
+│       └── (dashboard)/
+│           ├── orchestrator/       # Compact Deploy modal, cluster metrics, and 3-tab job inspector (job/[id])
+│           └── worker/             # Worker pool browser, Docker/script commands, and telemetry stream (job/[id])
 │
-├── generate_test_images.py         # Test generator: 10 images -> payload.zip
-├── generate_math_payload.py        # Test generator: 10 matrix blocks -> math_payload.zip
-├── generate_crypto_payload.py      # Test generator: 10 keyspace slices -> crypto_payload.zip
+├── tests/                          # Automated pytest suites (111 tests)
+│   ├── test_ast_sandbox.py
+│   ├── test_training_splitter.py
+│   ├── test_training_presets_worker.py
+│   ├── test_custom_model_worker.py
+│   ├── test_fedavg_aggregator.py
+│   ├── test_orchestrator_training_routes.py
+│   ├── test_model_training_e2e.py
+│   ├── test_csv_cleaning_e2e.py
+│   ├── test_text_splitter.py
+│   ├── test_text_cleaning_worker.py
+│   ├── test_text_cleaning_e2e.py
+│   ├── test_orchestrator_text_routes.py
+│   ├── test_phase5_workload_cleanup.py
+│   └── test_prod_*.py              # Production auth, config, streaming, presigned, queue, and health tests
 │
-├── MD/                             # Architectural design & protocol documentation
-│   ├── ARCHITECTURE.md             # Network topology, push vs. pull, technology choices
-│   ├── API_AND_SCHEMA.md           # Formal JSON payloads and message formats
-│   ├── WORKFLOW.md                 # Detailed job lifecycle breakdown
-│   └── BRAINSTORMING.md            # Initial design notes
-│
-└── survey paper/                   # Academic survey paper, diagrams, and evaluation methodology
+└── generate_*.py                   # Sample dataset and payload generators
 ```
 
 ---
 
-## 🎓 Academic Research Context
+## Academic Project Info
 
-This project represents the final 4th-year engineering capstone project:
-- **Title:** *DaeMon: A Resilient, Containerized Distributed Compute Grid with Active-Push Scheduling, Decoupled Storage, and Fault-Tolerant Edge Orchestration*
-- **Institution:** Department of Artificial Intelligence and Data Science, MET Bhujbal Knowledge City, Institute of Engineering, Nashik, India.
-- **Academic Documents Included:**
-  - `DaeMon_Project_Abstract.docx` / `.pdf`: Formal 1-page academic abstract.
-  - `survey paper/DaeMon_Survey_Paper.docx` / `.pdf`: Full IEEE conference paper format survey document with theoretical formulation, extended Amdahl's Law derivation, and empirical evaluations.
+- **Project:** DaeMon — Distributed Compute Grid for Dataset Cleaning and Multi-GPU Model Training
+- **Department:** Artificial Intelligence and Data Science, MET Bhujbal Knowledge City, Institute of Engineering, Nashik, India
+- **Documents:** `DaeMon_Project_Abstract.docx` / `.pdf` and `survey paper/`

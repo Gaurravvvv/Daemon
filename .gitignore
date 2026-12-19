@@ -4,7 +4,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# Virtual environments
+# Virtual environments & secrets
 venv/
 **/venv/
 .venv/
@@ -14,11 +14,13 @@ env/
 ENV/
 .env
 .env.*
+!.env.example
 *.env
 
-# Docker
+# Docker & local volumes
 .docker/
 docker-compose.override.yml
+minio_data/
 
 # IDEs and Editors
 .vscode/
@@ -43,17 +45,52 @@ yarn-error.log*
 out/
 build/
 *.tsbuildinfo
+next-env.d.ts
+**/next-env.d.ts
 
 # Test Datasets & Generated Payloads
-test_data_math/
-test_data_crypto/
-math_payload.zip
-crypto_payload.zip
+evaluation/
+datasets/
+test_data/
+*.csv
+*.jsonl
+cleaned_corpus_*
+test_upload.*
 *_payload.zip
+*.zip
 
-# Temporary Runtime / Worker Storage
+# Temporary Runtime, Logs & Worker Storage
 temp/
 tmp/
+logs/
+*.log
 daemon_worker/
-D:/Daemon_Minio_Data/
+*_in.csv
+*_clean.csv
+*_audit.json
+
+# Testing and Coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Non-Runtime Docs, Reports, Slides, Papers, Designs & Planning Artifacts
+evaluation/
+EVALUATION_REPORT.md
+Sem1_Project_Report/
 survey paper/
+ppt/
+ui_designs/
+MD/
+.planning/
+IMPLEMENTATION_PLAN.md
+DaeMon_Project_Abstract.docx
+DaeMon_Project_Abstract.pdf
+*.docx
+*.pdf
+*.pptx
+*.tex
+*.aux
+*.toc
+*.lof
+*.lot

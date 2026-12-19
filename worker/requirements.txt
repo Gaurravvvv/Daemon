@@ -1,7 +1,5 @@
-pika
-boto3
-requests
+pika==1.4.2
+boto3==1.43.55
+requests==2.34.2
 Pillow==11.1.0
-numpy
-cupy-cuda12x
-nvidia-cuda-nvrtc-cu12>=12.0.0
+numpy>=1.26.4,<2.3.0

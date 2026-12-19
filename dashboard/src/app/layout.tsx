@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { Inter, Courier_Prime } from "next/font/google";
+import { Inter, JetBrains_Mono } from "next/font/google";
 import { ThemeProvider } from "@/components/theme-provider";
 import "./globals.css";
 
@@ -8,15 +8,15 @@ const inter = Inter({
   subsets: ["latin"],
 });
 
-const courier = Courier_Prime({
-  weight: "400",
-  variable: "--font-courier",
+const jetbrainsMono = JetBrains_Mono({
+  variable: "--font-jetbrains-mono",
   subsets: ["latin"],
 });
 
 export const metadata: Metadata = {
-  title: "GridOS Admin Console",
-  description: "DaeMon Compute Grid Orchestrator Dashboard",
+  title: "DaeMon Studio — Distributed AI & Data Compute",
+  description:
+    "Distributed dataset sanitization, PyTorch FedAvg model training, and GPU image processing platform.",
 };
 
 export default function RootLayout({
@@ -26,17 +26,14 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" suppressHydrationWarning>
-      <head>
-        <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=swap" rel="stylesheet" />
-      </head>
       <body
-        className={`${inter.variable} ${courier.variable} antialiased min-h-screen bg-background`}
+        className={`${inter.variable} ${jetbrainsMono.variable} antialiased min-h-screen bg-background text-foreground`}
         suppressHydrationWarning
       >
         <ThemeProvider
           attribute="class"
           defaultTheme="dark"
-          enableSystem
+          enableSystem={false}
           disableTransitionOnChange
         >
           {children}

@@ -29,7 +29,7 @@ services:
     restart: unless-stopped
 
   minio:
-    image: minio/minio
+    image: pgsty/minio:latest
     container_name: daemon_minio
     ports:
       - "9090:9000"   # API port
