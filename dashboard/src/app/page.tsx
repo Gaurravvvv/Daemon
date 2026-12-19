@@ -2,14 +2,12 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { getDocsUrl } from "@/lib/api";
-import { setStoredRole, useIsClient, useStoredRole } from "@/lib/auth-role";
+import { setStoredRole, useAuthSession, useIsClient } from "@/lib/auth-role";
 import { HeroBackground } from "@/components/hero-background";
 import { Reveal } from "@/components/reveal";
 import { StudioHeader } from "@/components/studio-header";
 import {
   ArrowRightIcon,
-  BookOpenIcon,
   BrainIcon,
   CheckIcon,
   CpuIcon,
@@ -95,19 +93,25 @@ const WORKFLOW_STEPS = [
 export default function StudioLandingPage() {
   const router = useRouter();
   const isClient = useIsClient();
-  const storedRole = useStoredRole();
+  const { token, user } = useAuthSession();
+  const isAuthenticated = isClient && Boolean(token && user);
 
   const handleLaunchOrchestrator = () => {
-    if (isClient && storedRole === "orchestrator") {
+    if (isAuthenticated) {
+      setStoredRole("orchestrator");
       router.push("/orchestrator");
       return;
     }
-    router.push("/role-select?role=orchestrator");
+    router.push("/login?redirect=/orchestrator");
   };
 
   const handleJoinAsWorker = () => {
-    setStoredRole("worker");
-    router.push("/worker");
+    if (isAuthenticated) {
+      setStoredRole("worker");
+      router.push("/worker");
+      return;
+    }
+    router.push("/login?redirect=/worker");
   };
 
   if (!isClient) {
@@ -424,15 +428,6 @@ export default function StudioLandingPage() {
             >
               Role Gateway
             </Link>
-            <a
-              href={getDocsUrl()}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 hover:text-primary transition-colors"
-            >
-              <BookOpenIcon className="text-[13px]" />
-              <span>API Docs</span>
-            </a>
           </div>
         </div>
       </footer>

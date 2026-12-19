@@ -4,19 +4,24 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useTheme } from "next-themes";
-import { getDocsUrl } from "@/lib/api";
-import { setStoredRole, useIsClient, useStoredRole } from "@/lib/auth-role";
+import { apiUrl } from "@/lib/api";
 import {
-  AlertCircleIcon,
+  clearAuthSession,
+  setStoredRole,
+  useAuthSession,
+  useIsClient,
+} from "@/lib/auth-role";
+import {
   ArrowRightIcon,
-  BookOpenIcon,
+  CheckIcon,
   ChevronDownIcon,
   CpuIcon,
   DaemonMarkIcon,
   DashboardIcon,
-  LockIcon,
+  GoogleMarkIcon,
   LogOutIcon,
   MoonIcon,
+  ShieldCheckIcon,
   SlidersIcon,
   SunIcon,
   UserIcon,
@@ -35,19 +40,17 @@ export function StudioHeader({
   const pathname = usePathname();
   const { resolvedTheme, setTheme } = useTheme();
   const isClient = useIsClient();
-  const storedRole = useStoredRole();
+  const { token, user, role: storedRole } = useAuthSession();
 
   const [menuOpen, setMenuOpen] = useState(false);
-  const [showOrchLogin, setShowOrchLogin] = useState(false);
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
-  const [authError, setAuthError] = useState("");
 
   const menuContainerRef = useRef<HTMLDivElement>(null);
 
   const isOrchestratorRoute = pathname?.startsWith("/orchestrator") ?? false;
+  const isWorkerRoute = pathname?.startsWith("/worker") ?? false;
+  const isProfileRoute = pathname?.startsWith("/profile") ?? false;
   const isConsoleRoute =
-    isOrchestratorRoute || (pathname?.startsWith("/worker") ?? false);
+    isOrchestratorRoute || isWorkerRoute || isProfileRoute;
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -75,8 +78,16 @@ export function StudioHeader({
     };
   }, [menuOpen]);
 
-  const activeRole = isClient ? storedRole : null;
+  const isAuthenticated = isClient && Boolean(token && user);
+  const activeRole = isAuthenticated
+    ? storedRole || user?.default_role || "orchestrator"
+    : null;
   const isDark = isClient ? resolvedTheme !== "light" : true;
+
+  const userInitials = user
+    ? `${user.first_name?.[0] || ""}${user.last_name?.[0] || ""}`.toUpperCase() ||
+      "U"
+    : "";
 
   const toggleTheme = () => {
     setTheme(isDark ? "light" : "dark");
@@ -84,31 +95,12 @@ export function StudioHeader({
 
   const closeMenu = () => {
     setMenuOpen(false);
-    setShowOrchLogin(false);
-    setAuthError("");
   };
 
   const handleSelectOrchestrator = () => {
-    if (activeRole === "orchestrator") {
-      closeMenu();
-      router.push("/orchestrator");
-      return;
-    }
-    setAuthError("");
-    setShowOrchLogin((prev) => !prev);
-  };
-
-  const handleOrchestratorSignIn = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (username.trim() === "admin" && password === "admin") {
-      setStoredRole("orchestrator");
-      setUsername("");
-      setPassword("");
-      closeMenu();
-      router.push("/orchestrator");
-    } else {
-      setAuthError("Invalid credentials. Default is admin / admin");
-    }
+    setStoredRole("orchestrator");
+    closeMenu();
+    router.push("/orchestrator");
   };
 
   const handleSelectWorker = () => {
@@ -118,21 +110,16 @@ export function StudioHeader({
   };
 
   const handleSignOut = () => {
-    setStoredRole(null);
-    setUsername("");
-    setPassword("");
+    clearAuthSession();
     closeMenu();
     if (isConsoleRoute) {
       router.push("/");
     }
   };
 
-  const roleBadgeLabel =
-    activeRole === "orchestrator"
-      ? "Orchestrator"
-      : activeRole === "worker"
-        ? "Worker"
-        : "Sign In";
+  const roleBadgeLabel = !isAuthenticated
+    ? "Sign In"
+    : user?.first_name || "Account";
 
   return (
     <header className="h-14 w-full shrink-0 border-b border-border-base bg-surface/95 backdrop-blur-sm sticky top-0 z-40">
@@ -200,17 +187,6 @@ export function StudioHeader({
                 ? "Orchestrator Master Plane"
                 : "Volunteer Worker Pool"}
             </span>
-            {isOrchestratorRoute && (
-              <a
-                href={getDocsUrl()}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="hidden lg:inline-flex items-center gap-1.5 text-xs text-secondary hover:text-primary px-2 py-1 rounded-[6px] hover:bg-surface-container transition-colors shrink-0"
-              >
-                <BookOpenIcon className="text-[14px]" />
-                <span>API Docs</span>
-              </a>
-            )}
           </div>
         )}
 
@@ -237,26 +213,40 @@ export function StudioHeader({
               type="button"
               onClick={() => {
                 setMenuOpen((prev) => !prev);
-                setAuthError("");
               }}
               aria-haspopup="dialog"
               aria-expanded={menuOpen}
-              className={`h-8 px-3 rounded-[8px] border text-xs font-medium inline-flex items-center gap-2 transition-colors cursor-pointer ${
+              className={`h-8 px-2.5 rounded-[8px] border text-xs font-medium inline-flex items-center gap-2 transition-colors cursor-pointer ${
                 menuOpen
                   ? "border-primary bg-primary/10 text-foreground"
                   : "border-border-base bg-surface-container hover:border-border-hover text-foreground"
               }`}
             >
-              <UserIcon className="text-[14px] text-primary" />
-              <span>{roleBadgeLabel}</span>
+              {isAuthenticated ? (
+                <span className="w-5 h-5 rounded-full bg-primary/15 border border-primary/40 text-primary font-mono text-[10px] font-bold flex items-center justify-center shrink-0">
+                  {userInitials}
+                </span>
+              ) : (
+                <UserIcon className="text-[14px] text-primary" />
+              )}
+              <span className="max-w-[110px] truncate">{roleBadgeLabel}</span>
               {activeRole && (
                 <span
-                  className={`w-1.5 h-1.5 rounded-full ${
+                  className={`hidden sm:inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded bg-surface border border-border-base ${
                     activeRole === "orchestrator"
-                      ? "bg-primary"
-                      : "bg-success-emerald"
+                      ? "text-primary"
+                      : "text-success-emerald"
                   }`}
-                />
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      activeRole === "orchestrator"
+                        ? "bg-primary"
+                        : "bg-success-emerald"
+                    }`}
+                  />
+                  {activeRole === "orchestrator" ? "ORCH" : "WORKER"}
+                </span>
               )}
               <ChevronDownIcon
                 className={`text-[13px] text-secondary transition-transform duration-150 ${
@@ -268,142 +258,166 @@ export function StudioHeader({
             {menuOpen && (
               <div
                 role="dialog"
-                aria-label="Workspace Profile Switcher"
+                aria-label="Workspace Account Menu"
                 className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-2rem)] bg-surface border border-border-base rounded-[14px] shadow-2xl p-3 z-50"
               >
-                <div className="flex items-center justify-between px-1 pb-2.5 mb-2.5 border-b border-border-base">
-                  <div>
-                    <p className="text-xs font-semibold text-foreground">
-                      Studio Access Profile
-                    </p>
-                    <p className="text-[11px] text-secondary">
-                      {activeRole
-                        ? `Signed in as ${
-                            activeRole === "orchestrator"
-                              ? "Orchestrator"
-                              : "Worker Node"
-                          }`
-                        : "Select a workspace role to continue"}
-                    </p>
-                  </div>
-                  {activeRole && (
-                    <span className="ide-chip text-[10px] border-success-emerald/30 text-success-emerald">
-                      ACTIVE
-                    </span>
-                  )}
-                </div>
-
-                {/* Role Switcher Cards */}
-                <div className="space-y-2">
-                  <div
-                    className={`rounded-[10px] border transition-colors ${
-                      activeRole === "orchestrator" || showOrchLogin
-                        ? "border-primary/50 bg-primary/5"
-                        : "border-border-base bg-surface-container/60 hover:border-border-hover"
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={handleSelectOrchestrator}
-                      className="w-full p-2.5 flex items-start gap-2.5 text-left cursor-pointer"
-                    >
-                      <span className="w-8 h-8 rounded-[8px] bg-surface border border-border-base flex items-center justify-center text-primary shrink-0 mt-0.5">
-                        <DashboardIcon className="text-[15px]" />
-                      </span>
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold text-foreground">
-                            Orchestrator
-                          </span>
-                          <span className="text-[10px] font-mono text-primary">
-                            {activeRole === "orchestrator" ? "OPEN" : "SIGN IN"}
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-secondary leading-snug mt-0.5">
-                          Submit workloads, inspect metrics &amp; download artifacts
+                {isAuthenticated && user ? (
+                  <>
+                    <div className="flex items-start justify-between gap-2 px-1 pb-2.5 mb-2.5 border-b border-border-base">
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-foreground truncate">
+                          {user.first_name} {user.last_name}
+                        </p>
+                        <p className="text-[11px] font-mono text-secondary truncate">
+                          {user.email}
                         </p>
                       </div>
-                    </button>
+                      {user.email_verified && (
+                        <span className="ide-chip text-[10px] border-success-emerald/30 text-success-emerald shrink-0">
+                          <ShieldCheckIcon className="text-[11px]" />
+                          VERIFIED
+                        </span>
+                      )}
+                    </div>
 
-                    {showOrchLogin && activeRole !== "orchestrator" && (
-                      <form
-                        onSubmit={handleOrchestratorSignIn}
-                        className="px-2.5 pb-2.5 pt-2 border-t border-border-base/80 space-y-2"
+                    {/* Seamless Role Switcher */}
+                    <div className="space-y-2">
+                      <button
+                        type="button"
+                        onClick={handleSelectOrchestrator}
+                        className={`w-full p-2.5 rounded-[10px] border flex items-start gap-2.5 text-left transition-colors cursor-pointer ${
+                          activeRole === "orchestrator"
+                            ? "border-primary/50 bg-primary/5"
+                            : "border-border-base bg-surface-container/60 hover:border-border-hover"
+                        }`}
                       >
-                        {authError && (
-                          <div className="flex items-start gap-1.5 text-[11px] text-error-crimson bg-error-crimson/10 border border-error-crimson/30 rounded-[6px] px-2 py-1.5">
-                            <AlertCircleIcon className="text-[13px] mt-0.5 shrink-0" />
-                            <span>{authError}</span>
+                        <span className="w-8 h-8 rounded-[8px] bg-surface border border-border-base flex items-center justify-center text-primary shrink-0 mt-0.5">
+                          <DashboardIcon className="text-[15px]" />
+                        </span>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-foreground">
+                              Orchestrator
+                            </span>
+                            <span className="text-[10px] font-mono text-primary inline-flex items-center gap-1">
+                              {activeRole === "orchestrator" ? (
+                                <>
+                                  <CheckIcon className="text-[11px]" />
+                                  ACTIVE
+                                </>
+                              ) : (
+                                <>
+                                  SWITCH
+                                  <ArrowRightIcon className="text-[11px]" />
+                                </>
+                              )}
+                            </span>
                           </div>
-                        )}
-                        <div className="grid grid-cols-2 gap-2">
-                          <div>
-                            <label className="block text-[10px] font-mono uppercase text-secondary mb-1">
-                              Username
-                            </label>
-                            <input
-                              type="text"
-                              value={username}
-                              onChange={(e) => setUsername(e.target.value)}
-                              placeholder="admin"
-                              autoComplete="username"
-                              className="w-full h-8 px-2.5 rounded-[6px] bg-surface border border-border-base text-xs font-mono text-foreground focus:outline-none focus:border-primary"
-                              autoFocus
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[10px] font-mono uppercase text-secondary mb-1">
-                              Password
-                            </label>
-                            <input
-                              type="password"
-                              value={password}
-                              onChange={(e) => setPassword(e.target.value)}
-                              placeholder="admin"
-                              autoComplete="current-password"
-                              className="w-full h-8 px-2.5 rounded-[6px] bg-surface border border-border-base text-xs font-mono text-foreground focus:outline-none focus:border-primary"
-                            />
-                          </div>
+                          <p className="text-[11px] text-secondary leading-snug mt-0.5">
+                            Submit workloads, inspect metrics &amp; download artifacts
+                          </p>
                         </div>
-                        <button
-                          type="submit"
-                          className="w-full h-8 rounded-[6px] bg-primary text-on-primary text-xs font-semibold inline-flex items-center justify-center gap-1.5 hover:opacity-95 transition-opacity cursor-pointer"
-                        >
-                          <LockIcon className="text-[13px]" />
-                          <span>Enter Orchestrator</span>
-                        </button>
-                      </form>
-                    )}
-                  </div>
+                      </button>
 
-                  <button
-                    type="button"
-                    onClick={handleSelectWorker}
-                    className={`w-full p-2.5 rounded-[10px] border flex items-start gap-2.5 text-left transition-colors cursor-pointer ${
-                      activeRole === "worker"
-                        ? "border-success-emerald/50 bg-success-emerald/5"
-                        : "border-border-base bg-surface-container/60 hover:border-border-hover"
-                    }`}
-                  >
-                    <span className="w-8 h-8 rounded-[8px] bg-surface border border-border-base flex items-center justify-center text-success-emerald shrink-0 mt-0.5">
-                      <CpuIcon className="text-[15px]" />
-                    </span>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-foreground">
-                          Worker Node
+                      <button
+                        type="button"
+                        onClick={handleSelectWorker}
+                        className={`w-full p-2.5 rounded-[10px] border flex items-start gap-2.5 text-left transition-colors cursor-pointer ${
+                          activeRole === "worker"
+                            ? "border-success-emerald/50 bg-success-emerald/5"
+                            : "border-border-base bg-surface-container/60 hover:border-border-hover"
+                        }`}
+                      >
+                        <span className="w-8 h-8 rounded-[8px] bg-surface border border-border-base flex items-center justify-center text-success-emerald shrink-0 mt-0.5">
+                          <CpuIcon className="text-[15px]" />
                         </span>
-                        <span className="text-[10px] font-mono text-success-emerald inline-flex items-center gap-1">
-                          CONNECT
-                          <ArrowRightIcon className="text-[11px]" />
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-foreground">
+                              Worker Node
+                            </span>
+                            <span className="text-[10px] font-mono text-success-emerald inline-flex items-center gap-1">
+                              {activeRole === "worker" ? (
+                                <>
+                                  <CheckIcon className="text-[11px]" />
+                                  ACTIVE
+                                </>
+                              ) : (
+                                <>
+                                  SWITCH
+                                  <ArrowRightIcon className="text-[11px]" />
+                                </>
+                              )}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-secondary leading-snug mt-0.5">
+                            Attach GPU/CPU compute nodes to active pools
+                          </p>
+                        </div>
+                      </button>
+
+                      <Link
+                        href="/profile"
+                        onClick={closeMenu}
+                        className={`w-full px-2.5 py-2 rounded-[8px] border flex items-center justify-between text-xs font-medium transition-colors ${
+                          isProfileRoute
+                            ? "border-primary/50 bg-primary/5 text-primary"
+                            : "border-border-base bg-surface-container/40 hover:border-border-hover text-foreground"
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <UserIcon className="text-[14px] text-primary" />
+                          <span>Profile &amp; Account Settings</span>
                         </span>
-                      </div>
-                      <p className="text-[11px] text-secondary leading-snug mt-0.5">
-                        Attach GPU/CPU compute nodes to active pools
+                        <ArrowRightIcon className="text-[13px] text-secondary" />
+                      </Link>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="px-1 pb-2.5 mb-2.5 border-b border-border-base">
+                      <p className="text-xs font-semibold text-foreground">
+                        DaeMon Studio Account
+                      </p>
+                      <p className="text-[11px] text-secondary mt-0.5">
+                        Sign in to manage jobs or join a compute pool
                       </p>
                     </div>
-                  </button>
-                </div>
+
+                    <div className="space-y-2">
+                      <Link
+                        href="/login"
+                        onClick={closeMenu}
+                        className="btn-interactive w-full h-9 rounded-[8px] bg-primary text-on-primary text-xs font-semibold flex items-center justify-center gap-2"
+                      >
+                        <span>Sign In</span>
+                        <ArrowRightIcon className="text-[13px]" />
+                      </Link>
+
+                      <Link
+                        href="/signup"
+                        onClick={closeMenu}
+                        className="w-full h-9 rounded-[8px] border border-border-base bg-surface-container hover:border-primary/50 text-xs font-medium text-foreground flex items-center justify-center transition-colors"
+                      >
+                        Create Account
+                      </Link>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          closeMenu();
+                          window.location.href = apiUrl(
+                            "/api/v1/auth/google/login"
+                          );
+                        }}
+                        className="w-full h-9 rounded-[8px] border border-border-base bg-surface hover:border-border-hover text-xs font-medium text-foreground flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                      >
+                        <GoogleMarkIcon className="text-[15px]" />
+                        <span>Continue with Google</span>
+                      </button>
+                    </div>
+                  </>
+                )}
 
                 {/* Footer Actions */}
                 <div className="mt-3 pt-2.5 border-t border-border-base flex items-center justify-between gap-2">
@@ -425,7 +439,7 @@ export function StudioHeader({
                     )}
                   </button>
 
-                  {activeRole ? (
+                  {isAuthenticated ? (
                     <button
                       type="button"
                       onClick={handleSignOut}
@@ -440,7 +454,7 @@ export function StudioHeader({
                       onClick={closeMenu}
                       className="text-[11px] font-medium text-secondary hover:text-primary transition-colors"
                     >
-                      Role Gateway
+                      Access Gateway
                     </Link>
                   )}
                 </div>

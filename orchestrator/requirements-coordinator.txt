@@ -1,0 +1,2 @@
+-r requirements-api.txt
+torch>=2.5.1,<3.0.0

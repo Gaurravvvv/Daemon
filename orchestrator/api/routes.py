@@ -34,16 +34,32 @@ from services.storage import (
 )
 from services.redis_client import redis_manager
 from core.config import get_settings
+from core.rate_limit import rate_limit
 from core.splitter import TaskSplitter
 from core.csv_splitter import CSVSplitter
 from core.text_splitter import TextSplitter
 from core.training_splitter import TrainingSplitter, STARTER_MODEL_PY
 from core.ast_sandbox import validate_custom_model_ast, ASTSecurityError
-from core.fedavg import FedAvgCoordinator
-from core.aggregator import StateAggregator
+from core.coordinator_tasks import execute_aggregate_round, execute_stitch_job
+from services.job_helpers import (
+    build_chunk_manifests as _build_chunk_manifests,
+    compute_wall_time_seconds as _compute_wall_time_seconds,
+    publish_tasks_sync as _publish_tasks_sync,
+)
+
+FedAvgCoordinator: Any = None
+StateAggregator: Any = None
+if get_settings().orchestrator_role != "api":
+    from core.fedavg import FedAvgCoordinator as _FedAvgCoordinator
+    from core.aggregator import StateAggregator as _StateAggregator
+
+    FedAvgCoordinator = _FedAvgCoordinator
+    StateAggregator = _StateAggregator
 from core.security import (
     create_job_access_token,
+    get_optional_current_user,
     hash_password,
+    is_admin_api_request,
     require_api_auth,
     require_job_access,
     require_worker_auth,
@@ -53,21 +69,6 @@ from services.database import db
 
 router = APIRouter(prefix="/api/v1")
 logger = logging.getLogger(__name__)
-
-def _compute_wall_time_seconds(started_at: Optional[str], completed_at: str) -> Optional[float]:
-    """Return elapsed wall-clock seconds between ISO timestamps, or None if unavailable."""
-    if not started_at:
-        return None
-    try:
-        t0 = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
-        t1 = datetime.fromisoformat(completed_at.replace("Z", "+00:00"))
-        if t0.tzinfo is None:
-            t0 = t0.replace(tzinfo=timezone.utc)
-        if t1.tzinfo is None:
-            t1 = t1.replace(tzinfo=timezone.utc)
-        return round(max(0.0, (t1 - t0).total_seconds()), 3)
-    except Exception:
-        return None
 
 
 def _worker_completion_update(
@@ -112,41 +113,6 @@ def _worker_completion_update(
             detail["train_acc"] = round(float(req.train_acc), 6)
         update_ops["$push"] = {"chunk_details": detail}
     return update_ops
-
-
-_EPHEMERAL_MANIFEST_KEYS = (
-    "raw_data_get_url",
-    "preprocessor_get_url",
-    "custom_model_get_url",
-    "global_weights_get_url",
-    "result_put_urls",
-)
-
-
-def _sanitize_manifest_for_db(task: Dict[str, Any]) -> Dict[str, Any]:
-    """Strip short-lived presigned URLs from a task manifest before persisting to MongoDB."""
-    return {k: v for k, v in task.items() if k not in _EPHEMERAL_MANIFEST_KEYS}
-
-
-def _build_chunk_manifests(tasks: List[Dict[str, Any]], default_round: int = 1) -> Dict[str, Dict[str, Any]]:
-    """Index sanitized chunk manifests by '<round>:<chunk_index>' for dead-worker orphan recovery."""
-    manifests: Dict[str, Dict[str, Any]] = {}
-    for task in tasks:
-        chunk_idx = task.get("chunk_index", 0)
-        round_num = int(task.get("round") or default_round)
-        manifests[f"{round_num}:{chunk_idx}"] = _sanitize_manifest_for_db(task)
-    return manifests
-
-
-def _publish_tasks_sync(rmq_client: Any, pool_id: str, tasks: List[Dict[str, Any]]) -> None:
-    """Publish a list of task manifests using batch publish_tasks when available or publish_task fallback."""
-    if not tasks:
-        return
-    if hasattr(rmq_client, "publish_tasks"):
-        rmq_client.publish_tasks(pool_id, tasks)
-    else:
-        for task in tasks:
-            rmq_client.publish_task(pool_id, task)
 
 
 async def evaluate_readiness(
@@ -361,10 +327,19 @@ async def _emit_event(job_id: str, source: str, level: str, message: str, worker
         event["worker_id"] = worker_id
     await db.db.job_events.insert_one(event)
 
-@router.get("/jobs")
-async def list_jobs():
+@router.get("/jobs", dependencies=[rate_limit("jobs_list", 240, 60, "user_or_ip")])
+async def list_jobs(
+    scope: Optional[str] = Query(None),
+    current_user: Optional[Dict[str, Any]] = Depends(get_optional_current_user),
+):
+    query: Dict[str, Any] = {}
+    if scope == "mine":
+        if not current_user:
+            raise HTTPException(status_code=401, detail="Sign in required to view personal jobs.")
+        query["created_by"] = current_user["user_id"]
+
     jobs = []
-    cursor = db.db.jobs.find({}, {"preview_samples": 0, "audit_summary.preview_samples": 0}).sort("_id", -1)
+    cursor = db.db.jobs.find(query, {"preview_samples": 0, "audit_summary.preview_samples": 0}).sort("_id", -1)
     async for document in cursor:
         document["_id"] = str(document["_id"])
         if "progress" not in document:
@@ -379,7 +354,7 @@ async def list_jobs():
         jobs.append(document)
     return {"jobs": jobs}
 
-@router.post("/jobs/{job_id}/verify_password")
+@router.post("/jobs/{job_id}/verify_password", dependencies=[rate_limit("jobs_verify_password", 12, 60, "ip")])
 async def verify_password(job_id: str, req: VerifyPasswordRequest):
     job = await db.db.jobs.find_one({"job_id": job_id})
     if not job:
@@ -394,7 +369,7 @@ async def verify_password(job_id: str, req: VerifyPasswordRequest):
     token, ttl = create_job_access_token(job_id)
     return {"success": True, "access_token": token, "expires_in": ttl}
 
-@router.get("/jobs/{job_id}")
+@router.get("/jobs/{job_id}", dependencies=[rate_limit("jobs_detail", 240, 60, "user_or_ip")])
 async def get_job(job_id: str):
     job = await db.db.jobs.find_one({"job_id": job_id})
     if not job:
@@ -410,7 +385,7 @@ async def get_job(job_id: str):
     return job
 
 
-@router.get("/jobs/{job_id}/preview")
+@router.get("/jobs/{job_id}/preview", dependencies=[rate_limit("jobs_preview", 60, 60, "user_or_ip")])
 async def get_job_preview(job_id: str, request: Request):
     """Return bounded dirty-vs-clean preview samples and drop reasons for a job."""
     job = await db.db.jobs.find_one({"job_id": job_id})
@@ -426,8 +401,11 @@ async def get_job_preview(job_id: str, request: Request):
         "drop_reasons": audit_summary.get("drop_reasons", {}),
     }
 
-@router.post("/jobs/submit", response_model=JobSubmitResponse, status_code=202)
-async def submit_job(job_request: JobSubmitRequest):
+@router.post("/jobs/submit", response_model=JobSubmitResponse, status_code=202, dependencies=[rate_limit("jobs_submit", 20, 60, "user_or_ip")])
+async def submit_job(
+    job_request: JobSubmitRequest,
+    current_user: Optional[Dict[str, Any]] = Depends(get_optional_current_user),
+):
     normalized_type = _normalize_job_type(job_request.job_type)
     resolved_compute_mode = _resolve_compute_mode(normalized_type)
     job_id = f"job-{uuid.uuid4().hex[:10]}"
@@ -435,7 +413,7 @@ async def submit_job(job_request: JobSubmitRequest):
     persisted_rules = job_request.rules if job_request.rules is not None else (job_request.parameters or {})
     cleaned_password = (job_request.password or "").strip()
 
-    job_doc = {
+    job_doc: Dict[str, Any] = {
         "job_id": job_id,
         "job_name": job_request.job_name,
         "job_type": normalized_type,
@@ -457,6 +435,10 @@ async def submit_job(job_request: JobSubmitRequest):
         "rules": persisted_rules,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
+    if current_user:
+        job_doc["created_by"] = current_user["user_id"]
+        job_doc["creator_name"] = f"{current_user.get('first_name', '')} {current_user.get('last_name', '')}".strip()
+        job_doc["creator_email"] = current_user.get("email")
     if cleaned_password:
         job_doc["password"] = hash_password(cleaned_password)
     await db.db.jobs.insert_one(job_doc)
@@ -492,7 +474,7 @@ async def submit_job(job_request: JobSubmitRequest):
         resp["expires_in"] = ttl
     return resp
 
-@router.get("/training/starter_model.py")
+@router.get("/training/starter_model.py", dependencies=[rate_limit("training_starter", 30, 60, "user_or_ip")])
 async def download_starter_model():
     """Serve the 2-function custom PyTorch starter template (build_model, train_shard)."""
     return StreamingResponse(
@@ -502,7 +484,7 @@ async def download_starter_model():
     )
 
 
-@router.post("/jobs/upload_and_submit", status_code=202)
+@router.post("/jobs/upload_and_submit", status_code=202, dependencies=[rate_limit("jobs_upload", 15, 60, "user_or_ip")])
 async def upload_and_submit(
     job_name: str = Form(...),
     job_type: str = Form(...),
@@ -514,6 +496,7 @@ async def upload_and_submit(
     rules_json: Optional[str] = Form(None),
     file: UploadFile = File(...),
     model_file: Optional[UploadFile] = File(None),
+    current_user: Optional[Dict[str, Any]] = Depends(get_optional_current_user),
 ):
     # 1. Resolve partition count (accepts either split_count from UI or max_workers)
     partitions = split_count if split_count is not None else (max_workers if max_workers is not None else 10)
@@ -640,6 +623,10 @@ async def upload_and_submit(
             "rules": cleaning_rules,
             "created_at": datetime.now(timezone.utc).isoformat()
         }
+        if current_user:
+            job_doc["created_by"] = current_user["user_id"]
+            job_doc["creator_name"] = f"{current_user.get('first_name', '')} {current_user.get('last_name', '')}".strip()
+            job_doc["creator_email"] = current_user.get("email")
         if cleaned_password:
             job_doc["password"] = hash_password(cleaned_password)
 
@@ -766,21 +753,43 @@ async def upload_and_submit(
         resp["expires_in"] = ttl
     return resp
 
-@router.put("/jobs/{job_id}/halt", dependencies=[Depends(require_api_auth)])
-async def halt_job(job_id: str):
+def _enforce_job_owner(job: Dict[str, Any], request: Request, current_user: Optional[Dict[str, Any]]) -> None:
+    """Ensure only the job creator or an operator API-token caller can mutate/delete an owned job."""
+    owner_id = job.get("created_by")
+    if not owner_id:
+        return
+    if is_admin_api_request(request):
+        return
+    if current_user and current_user.get("user_id") == owner_id:
+        return
+    raise HTTPException(status_code=403, detail="You do not have permission to modify another user's job.")
+
+
+@router.put("/jobs/{job_id}/halt", dependencies=[Depends(require_api_auth), rate_limit("jobs_halt", 30, 60, "user_or_ip")])
+async def halt_job(
+    job_id: str,
+    request: Request,
+    current_user: Optional[Dict[str, Any]] = Depends(get_optional_current_user),
+):
     job = await db.db.jobs.find_one({"job_id": job_id})
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    _enforce_job_owner(job, request, current_user)
         
     await db.db.jobs.update_one({"job_id": job_id}, {"$set": {"status": "halted"}})
     await _emit_event(job_id, "ORCHESTRATOR", "WARNING", "Job HALTED by orchestrator. Workers will discard remaining chunks.")
     return {"status": "halted"}
 
-@router.delete("/jobs/{job_id}", dependencies=[Depends(require_api_auth)])
-async def delete_job(job_id: str):
+@router.delete("/jobs/{job_id}", dependencies=[Depends(require_api_auth), rate_limit("jobs_delete", 30, 60, "user_or_ip")])
+async def delete_job(
+    job_id: str,
+    request: Request,
+    current_user: Optional[Dict[str, Any]] = Depends(get_optional_current_user),
+):
     job = await db.db.jobs.find_one({"job_id": job_id})
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    _enforce_job_owner(job, request, current_user)
         
     await db.db.jobs.delete_one({"job_id": job_id})
     await db.db.job_events.delete_many({"job_id": job_id})
@@ -924,112 +933,37 @@ async def _handle_training_task_complete(
                     f"Round {current_round} failed: all {shards_per_round} shards failed.",
                 )
             else:
-                try:
-                    agg_out = await asyncio.to_thread(FedAvgCoordinator.aggregate_round, claimed, current_round)
-                except Exception as exc:
-                    await db.db.jobs.update_one(
-                        {"job_id": job_id},
-                        {"$set": {"round_aggregating": None}},
-                    )
-                    raise HTTPException(
-                        status_code=500,
-                        detail=f"FedAvg aggregation failed for round {current_round}: {exc}",
-                    ) from exc
-
-                round_entry = agg_out["round_entry"]
-                global_weights_url = agg_out["global_weights_url"]
-
-                if current_round < total_rounds:
-                    next_round = current_round + 1
-                    template = list(claimed.get("shard_manifest_template") or [])
-                    target_pool = claimed.get("pool_id") or job.get("pool_id") or "public_pool"
-                    next_tasks: List[Dict[str, Any]] = []
-                    for item in template:
-                        next_task = attach_presigned_urls(
-                            {
-                                "job_id": job_id,
-                                "task_id": f"{job_id}-r{next_round}-task-{uuid.uuid4().hex[:6]}",
-                                "job_type": "model_training",
-                                "raw_data_url": item["raw_data_url"],
-                                "chunk_index": item["chunk_index"],
-                                "total_chunks": total,
-                                "shards_per_round": shards_per_round,
-                                "round": next_round,
-                                "total_rounds": total_rounds,
-                                "compute_mode": claimed.get("compute_mode") or "gpu_only",
-                                "retry_count": 0,
-                                "rules": claimed.get("rules") or {},
-                                "training_mode": claimed.get("training_mode") or "preset",
-                                "preset": claimed.get("preset"),
-                                "preprocessor_url": claimed.get("preprocessor_url"),
-                                "custom_model_url": claimed.get("custom_model_url"),
-                                "global_weights_url": global_weights_url,
-                                "sample_count": item.get("sample_count"),
-                            },
-                            storage,
-                        )
-                        next_tasks.append(next_task)
-
-                    merged_manifests = dict(claimed.get("chunk_manifests") or {})
-                    merged_manifests.update(_build_chunk_manifests(next_tasks, default_round=next_round))
-
-                    await db.db.jobs.update_one(
-                        {"job_id": job_id, "current_round": current_round},
-                        {
-                            "$push": {"round_history": round_entry},
-                            "$set": {
-                                "latest_global_weights_url": global_weights_url,
-                                "current_round": next_round,
-                                "round_completed_chunks": 0,
-                                "round_failed_chunks": 0,
-                                "round_aggregating": None,
-                                "chunk_manifests": merged_manifests,
-                            },
-                        },
-                    )
-                    loss_val = (
-                        round_entry["val_loss"]
-                        if round_entry.get("val_loss") is not None
-                        else round_entry.get("train_loss")
-                    )
-                    acc_val = (
-                        round_entry["val_accuracy"]
-                        if round_entry.get("val_accuracy") is not None
-                        else round_entry.get("train_accuracy")
-                    )
+                if get_settings().effective_coordinator_async:
                     await _emit_event(
                         job_id,
                         "ORCHESTRATOR",
                         "INFO",
-                        f"Round {current_round}/{total_rounds} FedAvg complete (loss={loss_val}, acc={acc_val}). Dispatching Round {next_round}...",
+                        f"Round {current_round}/{total_rounds} shards finished. Queued FedAvg aggregation...",
                     )
-                    await asyncio.to_thread(_publish_tasks_sync, rabbitmq_client, target_pool, next_tasks)
+                    await asyncio.to_thread(
+                        rabbitmq_client.publish_coordinator_task,
+                        {"action": "aggregate_round", "job_id": job_id, "round": current_round},
+                    )
+                    if current_round >= total_rounds:
+                        new_progress = 100
                 else:
-                    completed_at_iso = datetime.now(timezone.utc).isoformat()
-                    wall_time_s = _compute_wall_time_seconds(
-                        claimed.get("created_at") or job.get("created_at"),
-                        completed_at_iso,
-                    )
-                    workers_used = claimed.get("workers_participated") or []
-                    final_set: Dict[str, Any] = {
-                        "latest_global_weights_url": global_weights_url,
-                        "progress": 100,
-                        "status": "completed",
-                        "completed_at": completed_at_iso,
-                        "total_systems_used": len(workers_used),
-                        "round_aggregating": None,
-                    }
-                    if wall_time_s is not None:
-                        final_set["wall_time_seconds"] = wall_time_s
-                    await db.db.jobs.update_one(
-                        {"job_id": job_id},
-                        {
-                            "$push": {"round_history": round_entry},
-                            "$set": final_set,
-                        },
-                    )
-                    new_progress = 100
-                    await StateAggregator.stitch_results(job_id)
+                    try:
+                        agg_result = await execute_aggregate_round(
+                            job_id,
+                            current_round,
+                            fedavg_cls=FedAvgCoordinator,
+                            aggregator_cls=StateAggregator,
+                            db_obj=db,
+                            rmq_obj=rabbitmq_client,
+                            storage_obj=storage,
+                        )
+                        if agg_result.get("status") == "completed":
+                            new_progress = 100
+                    except Exception as exc:
+                        raise HTTPException(
+                            status_code=500,
+                            detail=f"FedAvg aggregation failed for round {current_round}: {exc}",
+                        ) from exc
 
     if req.status == "failed":
         return {
@@ -1045,7 +979,7 @@ async def _handle_training_task_complete(
     }
 
 
-@router.post("/jobs/{job_id}/task_claim", dependencies=[Depends(require_worker_auth)])
+@router.post("/jobs/{job_id}/task_claim", dependencies=[Depends(require_worker_auth), rate_limit("jobs_task_claim", 600, 60, "worker_or_ip")])
 async def task_claim(job_id: str, req: TaskClaimRequest):
     """Atomically record an in-flight chunk lease on a processing job for orphan recovery."""
     chunk_key = f"{int(req.round or 1)}:{req.chunk_index}"
@@ -1070,7 +1004,7 @@ async def task_claim(job_id: str, req: TaskClaimRequest):
     return {"status": "claimed", "chunk_key": chunk_key}
 
 
-@router.post("/jobs/{job_id}/task_complete", dependencies=[Depends(require_worker_auth)])
+@router.post("/jobs/{job_id}/task_complete", dependencies=[Depends(require_worker_auth), rate_limit("jobs_task_complete", 600, 60, "worker_or_ip")])
 async def task_complete(job_id: str, req: TaskCompleteRequest):
     """
     Called by workers upon finishing (or failing) a task.
@@ -1133,7 +1067,13 @@ async def task_complete(job_id: str, req: TaskCompleteRequest):
                 finish_set["wall_time_seconds"] = wall_time_s
             await db.db.jobs.update_one({"job_id": job_id}, {"$set": finish_set})
             if completed_count > 0:
-                await StateAggregator.stitch_results(job_id)
+                if get_settings().effective_coordinator_async:
+                    await asyncio.to_thread(
+                        rabbitmq_client.publish_coordinator_task,
+                        {"action": "stitch_job", "job_id": job_id},
+                    )
+                else:
+                    await execute_stitch_job(job_id, aggregator_cls=StateAggregator)
 
         return {"status": "recorded_failure", "failed_chunks": failed_count}
 
@@ -1166,8 +1106,14 @@ async def task_complete(job_id: str, req: TaskCompleteRequest):
         if wall_time_s is not None:
             update_data["wall_time_seconds"] = wall_time_s
         await db.db.jobs.update_one({"job_id": job_id}, {"$set": update_data})
-        # Trigger background state stitcher
-        await StateAggregator.stitch_results(job_id)
+        # Trigger state stitcher asynchronously on coordinator or inline in combined mode
+        if get_settings().effective_coordinator_async:
+            await asyncio.to_thread(
+                rabbitmq_client.publish_coordinator_task,
+                {"action": "stitch_job", "job_id": job_id},
+            )
+        else:
+            await execute_stitch_job(job_id, aggregator_cls=StateAggregator)
     else:
         await db.db.jobs.update_one({"job_id": job_id}, {"$set": update_data})
 
@@ -1185,13 +1131,13 @@ class EventLogRequest(BaseModel):
     message: str
     worker_id: Optional[str] = None
 
-@router.post("/jobs/{job_id}/events", dependencies=[Depends(require_worker_auth)])
+@router.post("/jobs/{job_id}/events", dependencies=[Depends(require_worker_auth), rate_limit("jobs_events_write", 1200, 60, "worker_or_ip")])
 async def post_event(job_id: str, req: EventLogRequest):
     """Workers push real-time events here."""
     await _emit_event(job_id, req.source, req.level, req.message, req.worker_id)
     return {"status": "logged"}
 
-@router.get("/jobs/{job_id}/events")
+@router.get("/jobs/{job_id}/events", dependencies=[rate_limit("jobs_events_read", 300, 60, "user_or_ip")])
 async def get_events(job_id: str, after: Optional[str] = Query(None)):
     """Dashboard polls this to get new events."""
     query = {"job_id": job_id}
@@ -1207,7 +1153,7 @@ async def get_events(job_id: str, after: Optional[str] = Query(None)):
 
 # ── Results / Download Endpoints ──
 
-@router.get("/jobs/{job_id}/results")
+@router.get("/jobs/{job_id}/results", dependencies=[rate_limit("jobs_results", 60, 60, "user_or_ip")])
 async def list_results(job_id: str, request: Request):
     """List all processed result files for a completed job."""
     job = await db.db.jobs.find_one({"job_id": job_id})
@@ -1216,7 +1162,7 @@ async def list_results(job_id: str, request: Request):
     files = storage.list_results(job_id)
     return {"files": files}
 
-@router.get("/jobs/{job_id}/download")
+@router.get("/jobs/{job_id}/download", dependencies=[rate_limit("jobs_download", 30, 60, "user_or_ip")])
 async def download_results(job_id: str, request: Request):
     """
     Delivers the master stitched deliverable ZIP if generated,
@@ -1307,7 +1253,7 @@ async def download_results(job_id: str, request: Request):
     )
 
 
-@router.get("/jobs/{job_id}/report.json")
+@router.get("/jobs/{job_id}/report.json", dependencies=[rate_limit("jobs_report", 30, 60, "user_or_ip")])
 async def download_job_report_json(job_id: str, request: Request):
     """Download structured JSON evaluation telemetry (worker count, per-worker chunks & times, total wall time)."""
     job = await db.db.jobs.find_one({"job_id": job_id})
@@ -1324,7 +1270,7 @@ async def download_job_report_json(job_id: str, request: Request):
 
 # ── Worker Heartbeat & Registry Endpoints ──
 
-@router.post("/workers/register", response_model=WorkerRegisterResponse, dependencies=[Depends(require_worker_auth)])
+@router.post("/workers/register", response_model=WorkerRegisterResponse, dependencies=[Depends(require_worker_auth), rate_limit("workers_register", 60, 60, "worker_or_ip")])
 async def register_worker(worker: WorkerRegisterRequest):
     worker_doc = worker.model_dump()
     worker_doc["status"] = "online"
@@ -1341,7 +1287,7 @@ async def register_worker(worker: WorkerRegisterRequest):
     logger.info(f"Worker {worker.worker_id} registered with lease TTL {redis_manager.lease_ttl}s")
     return {"status": "registered", "heartbeat_interval": 5}
 
-@router.post("/workers/{worker_id}/heartbeat", response_model=WorkerHeartbeatResponse, dependencies=[Depends(require_worker_auth)])
+@router.post("/workers/{worker_id}/heartbeat", response_model=WorkerHeartbeatResponse, dependencies=[Depends(require_worker_auth), rate_limit("workers_heartbeat", 120, 60, "worker_or_ip")])
 async def worker_heartbeat(worker_id: str, pool_id: str = Query("public_pool")):
     """Ephemeral sliding-window heartbeat renewal (called every 5s by workers)."""
     redis_manager.renew_lease(worker_id, pool_id)
@@ -1351,7 +1297,7 @@ async def worker_heartbeat(worker_id: str, pool_id: str = Query("public_pool")):
     )
     return {"status": "acknowledged", "acknowledged": True}
 
-@router.get("/workers")
+@router.get("/workers", dependencies=[rate_limit("workers_list", 240, 60, "user_or_ip")])
 async def list_workers():
     """Lists all cluster workers and checks their real-time Redis lease status."""
     active_worker_ids = set(redis_manager.get_active_workers())
@@ -1417,7 +1363,7 @@ def _detect_master_network() -> Dict[str, Optional[str]]:
     }
 
 
-@router.get("/network-info", dependencies=[Depends(require_api_auth)])
+@router.get("/network-info", dependencies=[Depends(require_api_auth), rate_limit("network_info", 60, 60, "user_or_ip")])
 async def get_network_info():
     """Return Master IP info so the dashboard generates copy-ready remote worker commands."""
     return _detect_master_network()

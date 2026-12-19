@@ -373,6 +373,7 @@ def test_task_complete_tracks_systems_and_wall_time(route_client, monkeypatch):
         "created_at": started_at,
     })
 
+    resp = None
     for idx, (wid, dur_s) in enumerate((("node-alpha.local", 1.2), ("node-beta", 1.5), ("node-alpha.local", 0.8))):
         resp = client.post(
             "/api/v1/jobs/job-stats-1/task_complete",
@@ -387,6 +388,7 @@ def test_task_complete_tracks_systems_and_wall_time(route_client, monkeypatch):
         )
         assert resp.status_code == 200
 
+    assert resp is not None
     final_body = resp.json()
     assert final_body["progress"] == 100
     assert final_body["total_systems_used"] == 2

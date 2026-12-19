@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     """Centralized configuration for the DaeMon orchestrator."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(".env", "../.env"),
         env_file_encoding="utf-8",
         extra="ignore",
         populate_by_name=True,
@@ -32,10 +32,32 @@ class Settings(BaseSettings):
     minio_access_key: Optional[str] = Field(default=None, alias="MINIO_ACCESS_KEY")
     minio_secret_key: Optional[str] = Field(default=None, alias="MINIO_SECRET_KEY")
     minio_bucket: str = Field(default="daemon-jobs", alias="MINIO_BUCKET")
+    minio_region: str = Field(default="us-east-1", alias="MINIO_REGION")
+    s3_addressing_style: Literal["auto", "path", "virtual"] = Field(default="auto", alias="S3_ADDRESSING_STYLE")
+    orchestrator_role: Literal["all", "api", "coordinator"] = Field(default="all", alias="ORCHESTRATOR_ROLE")
+    coordinator_queue: str = Field(default="daemon.coordinator.tasks", alias="COORDINATOR_QUEUE")
+    coordinator_async_dispatch: Optional[bool] = Field(default=None, alias="COORDINATOR_ASYNC_DISPATCH")
+    coordinator_poll_interval_seconds: int = Field(default=4, alias="COORDINATOR_POLL_INTERVAL_SECONDS")
+    coordinator_port: int = Field(default=8001, alias="COORDINATOR_PORT")
     cors_origins_raw: Optional[str] = Field(default=None, alias="CORS_ORIGINS")
     api_auth_token: Optional[str] = Field(default=None, alias="API_AUTH_TOKEN")
     worker_auth_token: Optional[str] = Field(default=None, alias="WORKER_AUTH_TOKEN")
     job_token_secret: Optional[str] = Field(default=None, alias="JOB_TOKEN_SECRET")
+    jwt_secret_key: Optional[str] = Field(default=None, alias="JWT_SECRET_KEY")
+    jwt_expire_minutes: int = Field(default=1440, alias="JWT_EXPIRE_MINUTES")
+    google_client_id: Optional[str] = Field(default=None, alias="GOOGLE_CLIENT_ID")
+    google_client_secret: Optional[str] = Field(default=None, alias="GOOGLE_CLIENT_SECRET")
+    google_redirect_uri: Optional[str] = Field(default=None, alias="GOOGLE_REDIRECT_URI")
+    frontend_url: Optional[str] = Field(default=None, alias="FRONTEND_URL")
+    smtp_host: Optional[str] = Field(default=None, alias="SMTP_HOST")
+    smtp_port: int = Field(default=587, alias="SMTP_PORT")
+    smtp_user: Optional[str] = Field(default=None, alias="SMTP_USER")
+    smtp_password: Optional[str] = Field(default=None, alias="SMTP_PASSWORD")
+    smtp_from_email: Optional[str] = Field(default=None, alias="SMTP_FROM_EMAIL")
+    otp_ttl_seconds: int = Field(default=600, alias="OTP_TTL_SECONDS")
+    rate_limit_enabled: bool = Field(default=True, alias="RATE_LIMIT_ENABLED")
+    rate_limit_window_seconds: int = Field(default=60, alias="RATE_LIMIT_WINDOW_SECONDS")
+    trust_proxy_headers: bool = Field(default=False, alias="TRUST_PROXY_HEADERS")
     docs_enabled: Optional[bool] = Field(default=None, alias="DOCS_ENABLED")
     max_upload_size_bytes: int = Field(default=2 * 1024 * 1024 * 1024, alias="MAX_UPLOAD_SIZE_BYTES")
     presigned_url_ttl_seconds: int = Field(default=3600, alias="PRESIGNED_URL_TTL_SECONDS")
@@ -52,11 +74,21 @@ class Settings(BaseSettings):
             return cleaned or "development"
         return value
 
-    @field_validator("docs_enabled", mode="before")
+    @field_validator("docs_enabled", "coordinator_async_dispatch", mode="before")
     @classmethod
-    def _normalize_docs_enabled(cls, value: object) -> object:
+    def _normalize_optional_bool(cls, value: object) -> object:
         if isinstance(value, str) and value.strip() == "":
             return None
+        return value
+
+    @field_validator("orchestrator_role", mode="before")
+    @classmethod
+    def _normalize_orchestrator_role(cls, value: object) -> object:
+        if value is None:
+            return "all"
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            return cleaned or "all"
         return value
 
     @property
@@ -133,12 +165,40 @@ class Settings(BaseSettings):
         return not self.is_production
 
     @property
+    def effective_coordinator_async(self) -> bool:
+        if self.coordinator_async_dispatch is not None:
+            return bool(self.coordinator_async_dispatch)
+        return self.orchestrator_role == "api"
+
+    @property
     def effective_job_token_secret(self) -> str:
         if self.job_token_secret and self.job_token_secret.strip():
             return self.job_token_secret.strip()
         if self.api_auth_token and self.api_auth_token.strip():
             return self.api_auth_token.strip()
         return _PROCESS_JOB_TOKEN_SECRET
+
+    @property
+    def effective_jwt_secret(self) -> str:
+        if self.jwt_secret_key and self.jwt_secret_key.strip():
+            return self.jwt_secret_key.strip()
+        if self.job_token_secret and self.job_token_secret.strip():
+            return self.job_token_secret.strip()
+        return _PROCESS_JOB_TOKEN_SECRET
+
+    @property
+    def effective_frontend_url(self) -> str:
+        raw = (self.frontend_url or "").strip().rstrip("/")
+        if raw:
+            return raw
+        return "" if self.is_production else "http://localhost:5555"
+
+    @property
+    def effective_google_redirect_uri(self) -> str:
+        raw = (self.google_redirect_uri or "").strip()
+        if raw:
+            return raw
+        return "" if self.is_production else "http://localhost:8000/api/v1/auth/google/callback"
 
 
 _cached_settings: Optional[Settings] = None

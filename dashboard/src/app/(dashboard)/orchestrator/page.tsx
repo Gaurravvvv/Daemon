@@ -63,7 +63,7 @@ export default function OrchestratorDashboard() {
     const fetchData = async () => {
       try {
         const [jobsRes, workersRes] = await Promise.allSettled([
-          apiFetch("/api/v1/jobs"),
+          apiFetch("/api/v1/jobs?scope=mine"),
           apiFetch("/api/v1/workers"),
         ]);
         if (cancelled) return;

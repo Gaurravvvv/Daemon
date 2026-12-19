@@ -1,3 +1,5 @@
+import { getStoredAuthToken } from "@/lib/auth-role";
+
 const rawApiUrl = process.env.NEXT_PUBLIC_API_URL;
 
 export const API_BASE_URL = (
@@ -10,10 +12,6 @@ const JOB_TOKEN_STORAGE_PREFIX = "daemon_job_token_";
 export function apiUrl(path: string): string {
   const cleanPath = path.startsWith("/") ? path : `/${path}`;
   return `${API_BASE_URL}${cleanPath}`;
-}
-
-export function getDocsUrl(): string {
-  return API_BASE_URL ? `${API_BASE_URL}/docs` : "/docs";
 }
 
 export function isLoopbackApiBase(): boolean {
@@ -84,6 +82,10 @@ export function setJobAccessToken(jobId: string, token: string): void {
 
 export function getAuthHeaders(jobId?: string): Record<string, string> {
   const headers: Record<string, string> = {};
+  const jwtToken = getStoredAuthToken();
+  if (jwtToken) {
+    headers["Authorization"] = `Bearer ${jwtToken}`;
+  }
   const apiToken = getApiAuthToken();
   if (apiToken) {
     headers["X-API-Token"] = apiToken;

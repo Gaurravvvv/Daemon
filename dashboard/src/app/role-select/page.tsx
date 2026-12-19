@@ -1,53 +1,54 @@
 "use client";
 
-import { Suspense, useState } from "react";
+import { Suspense } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { setStoredRole, useIsClient } from "@/lib/auth-role";
+import { apiUrl } from "@/lib/api";
+import { setStoredRole, useAuthSession, useIsClient } from "@/lib/auth-role";
 import { StudioHeader } from "@/components/studio-header";
 import {
-  AlertCircleIcon,
   ArrowLeftIcon,
   ArrowRightIcon,
   CpuIcon,
   DaemonMarkIcon,
   DashboardIcon,
-  LockIcon,
+  GoogleMarkIcon,
 } from "@/components/icons";
 
 function RoleSelectInner({
-  initialRole,
+  intendedRole,
 }: {
-  initialRole: "none" | "orchestrator";
+  intendedRole: "orchestrator" | "worker" | null;
 }) {
   const router = useRouter();
   const isClient = useIsClient();
+  const { token, user } = useAuthSession();
 
-  const [selectedRole, setSelectedRole] = useState<"none" | "orchestrator">(
-    initialRole
-  );
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
-  const [error, setError] = useState("");
-
-  const handleOrchestratorLogin = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (username.trim() === "admin" && password === "admin") {
+  const handleOrchestratorSelect = () => {
+    if (token && user) {
       setStoredRole("orchestrator");
       router.push("/orchestrator");
     } else {
-      setError("Invalid credentials. Default is admin / admin");
+      router.push("/login?redirect=/orchestrator");
     }
   };
 
   const handleWorkerConnect = () => {
-    setStoredRole("worker");
-    router.push("/worker");
+    if (token && user) {
+      setStoredRole("worker");
+      router.push("/worker");
+    } else {
+      router.push("/login?redirect=/worker");
+    }
   };
 
   if (!isClient) {
     return null;
   }
+
+  const isAuthenticated = Boolean(token && user);
+  const redirectTarget =
+    intendedRole === "worker" ? "/worker" : "/orchestrator";
 
   return (
     <div className="min-h-screen bg-background text-foreground flex flex-col">
@@ -63,137 +64,110 @@ function RoleSelectInner({
               DAEMON STUDIO GATEWAY
             </span>
             <h1 className="text-xl sm:text-2xl font-bold title-tight text-foreground">
-              Cluster Access Gateway
+              {isAuthenticated
+                ? "Select Workspace Role"
+                : "Cluster Access Gateway"}
             </h1>
             <p className="text-xs text-secondary max-w-xs leading-relaxed">
-              Sign in as an Orchestrator to submit and monitor workloads, or
-              connect directly as a compute Worker Node.
+              {isAuthenticated
+                ? `Signed in as ${user?.first_name} ${user?.last_name}. Choose whether to enter the Orchestrator Console or join a Worker Pool.`
+                : "Sign in or create an account to launch distributed compute jobs or attach worker nodes."}
             </p>
           </div>
 
-          {selectedRole === "none" ? (
-            <div className="space-y-3">
+          <div className="space-y-3">
+            <button
+              type="button"
+              onClick={handleOrchestratorSelect}
+              className="card-interactive w-full p-4 border border-border-base hover:border-primary bg-surface-container rounded-[12px] flex items-center gap-3.5 text-left group cursor-pointer"
+            >
+              <span className="w-10 h-10 rounded-[10px] bg-surface border border-border-base flex items-center justify-center shrink-0 text-secondary group-hover:text-primary group-hover:border-primary/40 transition-colors">
+                <DashboardIcon className="text-[19px]" />
+              </span>
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-sm text-foreground group-hover:text-primary transition-colors">
+                    Orchestrator
+                  </span>
+                  <span className="ide-chip text-[10px]">MASTER</span>
+                </div>
+                <p className="text-xs text-secondary mt-0.5 truncate">
+                  Submit tasks, inspect metrics &amp; download artifacts
+                </p>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleWorkerConnect}
+              className="card-interactive w-full p-4 border border-border-base hover:border-success-emerald bg-surface-container rounded-[12px] flex items-center gap-3.5 text-left group cursor-pointer"
+            >
+              <span className="w-10 h-10 rounded-[10px] bg-surface border border-border-base flex items-center justify-center shrink-0 text-secondary group-hover:text-success-emerald group-hover:border-success-emerald/40 transition-colors">
+                <CpuIcon className="text-[19px]" />
+              </span>
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-sm text-foreground group-hover:text-success-emerald transition-colors">
+                    Worker Node
+                  </span>
+                  <span className="ide-chip text-[10px] text-success-emerald border-success-emerald/30">
+                    COMPUTE
+                  </span>
+                </div>
+                <p className="text-xs text-secondary mt-0.5 truncate">
+                  Attach idle GPU or CPU compute power to a pool
+                </p>
+              </div>
+            </button>
+          </div>
+
+          {!isAuthenticated && (
+            <div className="space-y-2.5 pt-2 border-t border-border-base">
+              <div className="grid grid-cols-2 gap-2.5">
+                <Link
+                  href={`/login?redirect=${encodeURIComponent(redirectTarget)}`}
+                  className="btn-interactive h-9 bg-primary text-on-primary text-xs font-semibold rounded-[8px] flex items-center justify-center gap-1.5"
+                >
+                  <span>Sign In</span>
+                  <ArrowRightIcon className="text-[13px]" />
+                </Link>
+                <Link
+                  href={`/signup?redirect=${encodeURIComponent(redirectTarget)}`}
+                  className="h-9 bg-surface-container border border-border-base hover:border-primary/50 text-xs font-medium text-foreground rounded-[8px] flex items-center justify-center transition-colors"
+                >
+                  Create Account
+                </Link>
+              </div>
+
               <button
                 type="button"
                 onClick={() => {
-                  setError("");
-                  setSelectedRole("orchestrator");
+                  window.location.href = apiUrl("/api/v1/auth/google/login");
                 }}
-                className="card-interactive w-full p-4 border border-border-base hover:border-primary bg-surface-container rounded-[12px] flex items-center gap-3.5 text-left group cursor-pointer"
+                className="w-full h-9 rounded-[8px] border border-border-base bg-surface hover:border-border-hover text-xs font-medium text-foreground flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
-                <span className="w-10 h-10 rounded-[10px] bg-surface border border-border-base flex items-center justify-center shrink-0 text-secondary group-hover:text-primary group-hover:border-primary/40 transition-colors">
-                  <DashboardIcon className="text-[19px]" />
-                </span>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-sm text-foreground group-hover:text-primary transition-colors">
-                      Orchestrator
-                    </span>
-                    <span className="ide-chip text-[10px]">MASTER</span>
-                  </div>
-                  <p className="text-xs text-secondary mt-0.5 truncate">
-                    Submit tasks, inspect metrics &amp; download artifacts
-                  </p>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleWorkerConnect}
-                className="card-interactive w-full p-4 border border-border-base hover:border-success-emerald bg-surface-container rounded-[12px] flex items-center gap-3.5 text-left group cursor-pointer"
-              >
-                <span className="w-10 h-10 rounded-[10px] bg-surface border border-border-base flex items-center justify-center shrink-0 text-secondary group-hover:text-success-emerald group-hover:border-success-emerald/40 transition-colors">
-                  <CpuIcon className="text-[19px]" />
-                </span>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-sm text-foreground group-hover:text-success-emerald transition-colors">
-                      Worker Node
-                    </span>
-                    <span className="ide-chip text-[10px] text-success-emerald border-success-emerald/30">
-                      COMPUTE
-                    </span>
-                  </div>
-                  <p className="text-xs text-secondary mt-0.5 truncate">
-                    Attach idle GPU or CPU compute power to a pool
-                  </p>
-                </div>
+                <GoogleMarkIcon className="text-[15px]" />
+                <span>Continue with Google</span>
               </button>
             </div>
-          ) : (
-            <form onSubmit={handleOrchestratorLogin} className="space-y-4">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setError("");
-                    setSelectedRole("none");
-                  }}
-                  className="text-secondary hover:text-primary p-1.5 rounded-[6px] hover:bg-surface-container transition-colors inline-flex items-center justify-center cursor-pointer"
-                  title="Back to Role Selection"
-                >
-                  <ArrowLeftIcon className="text-[16px]" />
-                </button>
-                <span className="micro-label text-primary font-bold">
-                  Orchestrator Authentication
-                </span>
-              </div>
-
-              {error && (
-                <div className="flex items-start gap-2 bg-error-crimson/10 border border-error-crimson/40 text-error-crimson text-xs p-3 rounded-[8px] font-mono leading-relaxed">
-                  <AlertCircleIcon className="text-[15px] mt-0.5 shrink-0" />
-                  <span>{error}</span>
-                </div>
-              )}
-
-              <div>
-                <label className="micro-label text-secondary block mb-1.5">
-                  Username
-                </label>
-                <input
-                  type="text"
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  className="w-full h-10 bg-surface-container border border-border-base rounded-[8px] px-3 font-mono text-xs sm:text-sm text-foreground focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary transition-all placeholder:text-secondary/50"
-                  placeholder="admin"
-                  autoComplete="username"
-                  autoFocus
-                />
-              </div>
-
-              <div>
-                <label className="micro-label text-secondary block mb-1.5">
-                  Password
-                </label>
-                <input
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="w-full h-10 bg-surface-container border border-border-base rounded-[8px] px-3 font-mono text-xs sm:text-sm text-foreground focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary transition-all placeholder:text-secondary/50"
-                  placeholder="admin"
-                  autoComplete="current-password"
-                />
-              </div>
-
-              <button
-                type="submit"
-                className="btn-interactive w-full h-10 bg-primary text-on-primary text-xs font-semibold rounded-[8px] border border-primary shadow-sm hover:opacity-95 flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <LockIcon className="text-[15px]" />
-                <span>Sign In to Orchestrator</span>
-                <ArrowRightIcon className="text-[14px]" />
-              </button>
-            </form>
           )}
 
-          <div className="pt-4 border-t border-border-base flex items-center justify-center">
+          <div className="pt-3 border-t border-border-base flex items-center justify-between text-xs">
             <Link
               href="/"
-              className="inline-flex items-center gap-1.5 text-xs text-secondary hover:text-foreground transition-colors"
+              className="inline-flex items-center gap-1.5 text-secondary hover:text-foreground transition-colors"
             >
               <ArrowLeftIcon className="text-[13px]" />
               <span>Return to Home</span>
             </Link>
+            {isAuthenticated && (
+              <Link
+                href="/profile"
+                className="text-primary hover:underline font-medium"
+              >
+                Profile Settings
+              </Link>
+            )}
           </div>
         </div>
       </main>
@@ -203,9 +177,14 @@ function RoleSelectInner({
 
 function RoleSelectWithParams() {
   const searchParams = useSearchParams();
-  const initialRole =
-    searchParams.get("role") === "orchestrator" ? "orchestrator" : "none";
-  return <RoleSelectInner key={initialRole} initialRole={initialRole} />;
+  const roleParam = searchParams.get("role");
+  const intendedRole =
+    roleParam === "orchestrator"
+      ? "orchestrator"
+      : roleParam === "worker"
+        ? "worker"
+        : null;
+  return <RoleSelectInner intendedRole={intendedRole} />;
 }
 
 export default function RoleSelectPage() {

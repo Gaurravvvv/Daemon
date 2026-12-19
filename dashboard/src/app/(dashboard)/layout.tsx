@@ -1,9 +1,16 @@
 "use client";
 
+import { useEffect } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { getDocsUrl } from "@/lib/api";
-import { setStoredRole, useIsClient } from "@/lib/auth-role";
+import { apiFetch } from "@/lib/api";
+import {
+  clearAuthSession,
+  setStoredRole,
+  updateStoredAuthUser,
+  useAuthSession,
+  useIsClient,
+} from "@/lib/auth-role";
 import { StudioHeader } from "@/components/studio-header";
 import {
   DeployModalProvider,
@@ -11,7 +18,6 @@ import {
 } from "@/components/deploy-job-modal";
 import {
   ArrowLeftIcon,
-  BookOpenIcon,
   CpuIcon,
   DaemonMarkIcon,
   DashboardIcon,
@@ -19,18 +25,86 @@ import {
   MonitorIcon,
   PlusIcon,
   ServerIcon,
+  UserIcon,
 } from "@/components/icons";
 
 function DashboardShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const { openDeployModal } = useDeployModal();
-  const isOrchestrator = pathname?.startsWith("/orchestrator") ?? false;
+  const { token, user, role: storedRole } = useAuthSession();
+
+  const isOrchestratorRoute = pathname?.startsWith("/orchestrator") ?? false;
+  const isWorkerRoute = pathname?.startsWith("/worker") ?? false;
+  const isProfileRoute = pathname?.startsWith("/profile") ?? false;
   const isNodesRoute = pathname?.startsWith("/orchestrator/nodes") ?? false;
-  const isJobsRoute = isOrchestrator && !isNodesRoute;
+  const isJobsRoute = isOrchestratorRoute && !isNodesRoute;
+
+  const activeRole = isOrchestratorRoute
+    ? "orchestrator"
+    : isWorkerRoute
+      ? "worker"
+      : storedRole || user?.default_role || "orchestrator";
+  const isOrchestratorMode = activeRole === "orchestrator";
+
+  useEffect(() => {
+    if (!token || !user) {
+      const target = pathname || "/orchestrator";
+      router.replace(`/login?redirect=${encodeURIComponent(target)}`);
+      return;
+    }
+
+    let cancelled = false;
+    const verifySession = async () => {
+      try {
+        const res = await apiFetch("/api/v1/auth/me");
+        if (cancelled) return;
+        if (res.status === 401) {
+          clearAuthSession();
+          router.replace(
+            `/login?redirect=${encodeURIComponent(pathname || "/orchestrator")}`
+          );
+          return;
+        }
+        if (res.ok) {
+          const data = (await res.json()) as { user?: typeof user };
+          if (!cancelled && data.user) {
+            updateStoredAuthUser(data.user);
+          }
+        }
+      } catch {
+        // Keep active session if orchestrator is momentarily restarting
+      }
+    };
+
+    verifySession();
+    return () => {
+      cancelled = true;
+    };
+  }, [token, user, pathname, router]);
+
+  if (!token || !user) {
+    return (
+      <div className="min-h-screen bg-background flex items-center justify-center p-4">
+        <div className="ide-chip border-primary/30 text-primary">
+          VERIFYING STUDIO SESSION...
+        </div>
+      </div>
+    );
+  }
+
+  const handleSwitchRole = () => {
+    if (isOrchestratorMode) {
+      setStoredRole("worker");
+      router.push("/worker");
+    } else {
+      setStoredRole("orchestrator");
+      router.push("/orchestrator");
+    }
+  };
 
   const handleSignOut = () => {
-    setStoredRole(null);
+    clearAuthSession();
     router.push("/");
   };
 
@@ -78,7 +152,7 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
           <div className="w-8 h-[1px] bg-border-base" />
 
           <nav className="flex flex-col gap-2.5 flex-1">
-            {isOrchestrator ? (
+            {isOrchestratorMode ? (
               <>
                 <button
                   type="button"
@@ -113,37 +187,65 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
                 >
                   <ServerIcon className="text-[18px]" />
                 </Link>
-
-                <a
-                  href={getDocsUrl()}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="w-10 h-10 rounded-[10px] border border-transparent text-secondary hover:text-primary hover:border-border-base hover:bg-surface-container flex items-center justify-center transition-colors"
-                  title="FastAPI Swagger API Documentation"
-                >
-                  <BookOpenIcon className="text-[18px]" />
-                </a>
               </>
             ) : (
               <Link
                 href="/worker"
-                className="w-10 h-10 rounded-[10px] border bg-primary text-on-primary border-primary shadow-sm flex items-center justify-center transition-opacity hover:opacity-95"
+                className={`w-10 h-10 rounded-[10px] border flex items-center justify-center transition-opacity ${
+                  isWorkerRoute
+                    ? "bg-primary text-on-primary border-primary shadow-sm"
+                    : "border-transparent text-secondary hover:text-primary hover:border-border-base hover:bg-surface-container"
+                }`}
                 title="Volunteer Worker Pool"
               >
                 <CpuIcon className="text-[18px]" />
               </Link>
             )}
+
+            <div className="w-6 h-[1px] bg-border-base mx-auto my-0.5" />
+
+            <button
+              type="button"
+              onClick={handleSwitchRole}
+              className="w-10 h-10 rounded-[10px] border border-transparent text-secondary hover:text-primary hover:border-border-base hover:bg-surface-container flex items-center justify-center transition-colors cursor-pointer"
+              title={
+                isOrchestratorMode
+                  ? "Switch to Worker Pool View"
+                  : "Switch to Orchestrator View"
+              }
+              aria-label={
+                isOrchestratorMode
+                  ? "Switch to Worker Pool View"
+                  : "Switch to Orchestrator View"
+              }
+            >
+              {isOrchestratorMode ? (
+                <CpuIcon className="text-[18px]" />
+              ) : (
+                <DashboardIcon className="text-[18px]" />
+              )}
+            </button>
+
+            <Link
+              href="/profile"
+              className={`w-10 h-10 rounded-[10px] border flex items-center justify-center transition-all ${
+                isProfileRoute
+                  ? "bg-primary text-on-primary border-primary shadow-sm"
+                  : "border-transparent text-secondary hover:text-primary hover:border-border-base hover:bg-surface-container"
+              }`}
+              title="Profile & Account Settings"
+              aria-label="Profile & Account Settings"
+            >
+              <UserIcon className="text-[18px]" />
+            </Link>
           </nav>
 
           <button
             type="button"
             onClick={handleSignOut}
             className="mt-auto w-10 h-10 rounded-[10px] border border-transparent text-secondary hover:text-error-crimson hover:bg-error-crimson/10 hover:border-error-crimson/30 flex items-center justify-center transition-colors cursor-pointer"
-            title={
-              isOrchestrator
-                ? "Sign Out of Orchestrator Console"
-                : "Disconnect from Worker Pool"
-            }
+            title="Sign Out"
+            aria-label="Sign Out"
           >
             <LogOutIcon className="text-[18px]" />
           </button>
@@ -163,7 +265,11 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
               <span className="font-mono">Heartbeat: 5s</span>
               <span className="text-border-hover">&bull;</span>
               <span className="truncate">
-                {isOrchestrator ? "Orchestrator Control" : "Worker Donor"}
+                {isProfileRoute
+                  ? "Account Studio"
+                  : isOrchestratorMode
+                    ? "Orchestrator Control"
+                    : "Worker Donor"}
               </span>
             </div>
             <span className="font-mono shrink-0">DaeMon Studio</span>

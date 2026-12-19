@@ -1,4 +1,5 @@
 import logging
+from typing import Any
 from motor.motor_asyncio import AsyncIOMotorClient
 
 from core.config import get_settings
@@ -7,8 +8,8 @@ logger = logging.getLogger(__name__)
 
 
 class MongoDB:
-    client: AsyncIOMotorClient = None
-    db = None
+    client: Any = None
+    db: Any = None
 
 
 db = MongoDB()
@@ -20,7 +21,10 @@ async def ensure_indexes() -> None:
         return
     settings = get_settings()
     await db.db.jobs.create_index("job_id", unique=True)
+    await db.db.jobs.create_index("created_by")
     await db.db.workers.create_index("worker_id", unique=True)
+    await db.db.users.create_index("user_id", unique=True)
+    await db.db.users.create_index("email", unique=True)
     await db.db.job_events.create_index([("job_id", 1), ("timestamp", 1)])
     await db.db.job_events.create_index("created_at_dt", expireAfterSeconds=settings.event_ttl_seconds)
 

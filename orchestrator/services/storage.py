@@ -26,18 +26,23 @@ class MinioStorage:
         self.access_key = settings.effective_minio_access_key
         self.secret_key = settings.effective_minio_secret_key
         self.bucket_name = settings.minio_bucket
+        self.region_name = (settings.minio_region or "us-east-1").strip() or "us-east-1"
 
-        s3_config = Config(
-            signature_version="s3v4",
-            connect_timeout=3,
-            retries={"max_attempts": 2},
-        )
+        s3_config_kwargs: Dict[str, Any] = {
+            "signature_version": "s3v4",
+            "connect_timeout": 5,
+            "retries": {"max_attempts": 2},
+        }
+        if settings.s3_addressing_style != "auto":
+            s3_config_kwargs["s3"] = {"addressing_style": settings.s3_addressing_style}
+        s3_config = Config(**s3_config_kwargs)
         if self.endpoint:
             self.s3 = boto3.client(
                 "s3",
                 endpoint_url=self.endpoint,
                 aws_access_key_id=self.access_key,
                 aws_secret_access_key=self.secret_key,
+                region_name=self.region_name,
                 config=s3_config,
             )
         else:
@@ -52,6 +57,7 @@ class MinioStorage:
                     endpoint_url=self.public_endpoint,
                     aws_access_key_id=self.access_key,
                     aws_secret_access_key=self.secret_key,
+                    region_name=self.region_name,
                     config=s3_config,
                 )
         else:
@@ -65,7 +71,12 @@ class MinioStorage:
         try:
             self.s3.head_bucket(Bucket=self.bucket_name)
             self._bucket_checked = True
-        except ClientError:
+        except ClientError as head_err:
+            err_code = str(head_err.response.get("Error", {}).get("Code") or "")
+            if err_code in ("403", "AccessDenied"):
+                # Scoped bucket-only credentials (common on R2/B2) cannot create buckets; assume pre-created.
+                self._bucket_checked = True
+                return
             logger.info(f"Bucket {self.bucket_name} not found. Creating it...")
             try:
                 self.s3.create_bucket(Bucket=self.bucket_name)

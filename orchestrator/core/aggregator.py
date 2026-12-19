@@ -753,6 +753,7 @@ async def monitor_jobs():
     instance_id = f"orch-{uuid.uuid4().hex[:8]}"
 
     while True:
+        poll_interval = max(1, int(get_settings().coordinator_poll_interval_seconds or 4))
         try:
             is_leader = (
                 redis_manager.acquire_leader_lock("monitor_jobs", instance_id, ttl=12)
@@ -760,7 +761,7 @@ async def monitor_jobs():
                 else True
             )
             if not is_leader:
-                await asyncio.sleep(4)
+                await asyncio.sleep(poll_interval)
                 continue
 
             # 1. Check for processing jobs that have completed all chunks but aren't stitched yet
@@ -797,5 +798,5 @@ async def monitor_jobs():
         except Exception as e:
             logger.error(f"Error in aggregator & reaper loop: {e}")
 
-        # Poll every 4 seconds
-        await asyncio.sleep(4)
+        # Poll on configured interval
+        await asyncio.sleep(poll_interval)

@@ -1,7 +1,8 @@
 import json
 import logging
 import threading
-from typing import List
+import time
+from typing import Any, Callable, List
 
 import pika
 
@@ -15,8 +16,8 @@ class RabbitMQClient:
 
     def __init__(self):
         self._lock = threading.Lock()
-        self.connection = None
-        self.channel = None
+        self.connection: Any = None
+        self.channel: Any = None
         self.url = get_settings().effective_rabbitmq_url
 
     def _connect_unlocked(self) -> bool:
@@ -56,26 +57,86 @@ class RabbitMQClient:
     def publish_task(self, pool_id: str, task_payload: dict):
         self.publish_tasks(pool_id, [task_payload])
 
+    def publish_coordinator_task(self, task_payload: dict) -> None:
+        """Publish an asynchronous coordination event (stitch_job / aggregate_round) to the coordinator queue."""
+        queue_name = get_settings().coordinator_queue
+        self.publish_tasks(queue_name, [task_payload])
+
+    def consume_coordinator_tasks(
+        self,
+        handler: Callable[[dict], None],
+        stop_event: threading.Event,
+    ) -> None:
+        """Consume coordinator tasks on a dedicated connection with reconnect backoff."""
+        backoff = 1
+        while not stop_event.is_set():
+            conn = None
+            try:
+                settings = get_settings()
+                queue_name = settings.coordinator_queue
+                params = pika.URLParameters(settings.effective_rabbitmq_url)
+                params.heartbeat = settings.rabbitmq_heartbeat
+                params.blocked_connection_timeout = 300
+                params.socket_timeout = 5
+                conn = pika.BlockingConnection(params)
+                ch = conn.channel()
+                ch.queue_declare(queue=queue_name, durable=True)
+                ch.basic_qos(prefetch_count=1)
+                backoff = 1
+                logger.info("Coordinator consumer connected to RabbitMQ queue '%s'.", queue_name)
+
+                for method, _props, body in ch.consume(queue=queue_name, inactivity_timeout=1.0):
+                    if stop_event.is_set():
+                        break
+                    if method is None:
+                        continue
+                    try:
+                        payload = json.loads(body.decode("utf-8"))
+                        handler(payload)
+                        ch.basic_ack(delivery_tag=method.delivery_tag)
+                    except Exception as task_err:
+                        logger.error("Coordinator task failed (%s); requeuing.", task_err)
+                        try:
+                            ch.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
+                        except Exception:
+                            pass
+            except Exception as exc:
+                if not stop_event.is_set():
+                    logger.warning("Coordinator RabbitMQ consumer disconnected (%s); retrying in %ds...", exc, backoff)
+                    stop_event.wait(backoff)
+                    backoff = min(30, backoff * 2)
+            finally:
+                if conn is not None:
+                    try:
+                        if not getattr(conn, "is_closed", True):
+                            conn.close()
+                    except Exception:
+                        pass
+
     def publish_tasks(self, pool_id: str, tasks: List[dict]) -> None:
         """Declare queue once and publish a batch of persistent tasks under one lock."""
         if not tasks:
             return
         with self._lock:
             self._ensure_channel_unlocked()
+            ch = self.channel
+            if ch is None:
+                raise ConnectionError("Cannot publish task: RabbitMQ channel is not available.")
             try:
-                self.channel.queue_declare(queue=pool_id, durable=True)
+                ch.queue_declare(queue=pool_id, durable=True)
             except Exception as e:
                 logger.warning(f"Queue declare failed ({e}), reconnecting...")
                 self._connect_unlocked()
-                if not self.channel:
+                ch = self.channel
+                if ch is None:
                     raise ConnectionError("Reconnection to RabbitMQ failed.")
-                self.channel.queue_declare(queue=pool_id, durable=True)
+                ch.queue_declare(queue=pool_id, durable=True)
 
             props = pika.BasicProperties(delivery_mode=2)
             for task_payload in tasks:
                 body = json.dumps(task_payload)
                 try:
-                    self.channel.basic_publish(
+                    ch.basic_publish(
                         exchange="",
                         routing_key=pool_id,
                         body=body,
@@ -85,10 +146,11 @@ class RabbitMQClient:
                 except Exception as e:
                     logger.warning(f"Publish failed ({e}), reconnecting and retrying...")
                     self._connect_unlocked()
-                    if not self.channel:
+                    ch = self.channel
+                    if ch is None:
                         raise ConnectionError("Reconnection to RabbitMQ failed.")
-                    self.channel.queue_declare(queue=pool_id, durable=True)
-                    self.channel.basic_publish(
+                    ch.queue_declare(queue=pool_id, durable=True)
+                    ch.basic_publish(
                         exchange="",
                         routing_key=pool_id,
                         body=body,

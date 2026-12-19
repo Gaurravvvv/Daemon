@@ -1,6 +1,8 @@
+import json
 import logging
+import threading
 import time
-from typing import Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.config import get_settings
 
@@ -18,6 +20,9 @@ class RedisManager:
         self.redis_url = get_settings().effective_redis_url
         self.client = None
         self._memory_leases: Dict[str, float] = {}
+        self._memory_ephemeral: Dict[str, tuple] = {}
+        self._memory_rate_limits: Dict[str, Tuple[int, float]] = {}
+        self._rate_limit_lock = threading.Lock()
         self.lease_ttl = 15  # seconds
 
     def connect(self):
@@ -125,6 +130,122 @@ class RedisManager:
             else:
                 self._memory_leases.pop(w, None)
         return active
+
+    def set_json_ephemeral(self, key: str, data: Dict[str, Any], ttl_seconds: int) -> None:
+        """Store short-lived JSON payload in Redis with TTL and memory fallback."""
+        encoded = json.dumps(data)
+        ttl = max(1, int(ttl_seconds))
+        if self.client is not None:
+            try:
+                self.client.set(key, encoded, ex=ttl)
+                return
+            except Exception as e:
+                logger.warning(f"Redis set_json_ephemeral failed ({e}), using memory fallback.")
+                self.client = None
+        self._memory_ephemeral[key] = (encoded, time.time() + ttl)
+
+    def get_json_ephemeral(self, key: str) -> Optional[Dict[str, Any]]:
+        """Read short-lived JSON payload from Redis or memory fallback."""
+        if self.client is not None:
+            try:
+                raw = self.client.get(key)
+                if raw:
+                    return json.loads(raw)
+                return None
+            except Exception as e:
+                logger.warning(f"Redis get_json_ephemeral failed ({e}), checking memory fallback.")
+                self.client = None
+        entry = self._memory_ephemeral.get(key)
+        if not entry:
+            return None
+        encoded, exp = entry
+        if time.time() >= exp:
+            self._memory_ephemeral.pop(key, None)
+            return None
+        return json.loads(encoded)
+
+    def delete_ephemeral(self, key: str) -> None:
+        """Remove an ephemeral key from Redis and memory fallback."""
+        self._memory_ephemeral.pop(key, None)
+        if self.client is not None:
+            try:
+                self.client.delete(key)
+            except Exception:
+                pass
+
+    def consume_json_ephemeral(self, key: str) -> Optional[Dict[str, Any]]:
+        """Atomically fetch and delete an ephemeral key (for single-use exchange codes/states)."""
+        if self.client is not None:
+            try:
+                raw = None
+                if hasattr(self.client, "getdel"):
+                    raw = self.client.getdel(key)
+                else:
+                    raw = self.client.get(key)
+                    if raw:
+                        self.client.delete(key)
+                if raw:
+                    return json.loads(raw)
+                return None
+            except Exception as e:
+                logger.warning(f"Redis consume_json_ephemeral failed ({e}), falling back to memory.")
+                self.client = None
+        entry = self._memory_ephemeral.pop(key, None)
+        if not entry:
+            return None
+        encoded, exp = entry
+        if time.time() >= exp:
+            return None
+        return json.loads(encoded)
+
+    def increment_rate_limit(self, key: str, window_seconds: int = 60) -> Tuple[int, int]:
+        """Increment fixed-window counter in Redis (or locked memory) returning (count, retry_after_s)."""
+        window = max(1, int(window_seconds))
+        if self.client is not None:
+            try:
+                raw_count = self.client.incr(key)
+                if not isinstance(raw_count, int):
+                    raise TypeError("Redis client mock returned non-int count")
+                count = int(raw_count)
+                if count == 1:
+                    self.client.expire(key, window)
+                    ttl = window
+                else:
+                    ttl = int(self.client.ttl(key))
+                    if ttl <= 0:
+                        self.client.expire(key, window)
+                        ttl = window
+                return count, max(1, ttl)
+            except (TypeError, AttributeError):
+                pass
+            except Exception as e:
+                logger.warning(f"Redis increment_rate_limit failed ({e}), falling back to memory.")
+                self.client = None
+
+        now = time.time()
+        with self._rate_limit_lock:
+            entry = self._memory_rate_limits.get(key)
+            if not entry or now >= entry[1]:
+                expires_at = now + window
+                self._memory_rate_limits[key] = (1, expires_at)
+                return 1, window
+            count = entry[0] + 1
+            expires_at = entry[1]
+            self._memory_rate_limits[key] = (count, expires_at)
+            retry_after = max(1, int(expires_at - now) + 1)
+            return count, retry_after
+
+    def reset_rate_limits(self, prefix: str = "daemon:rl:") -> None:
+        """Clear in-memory (and matching Redis) rate-limit keys (useful for tests)."""
+        with self._rate_limit_lock:
+            for k in [key for key in self._memory_rate_limits if key.startswith(prefix)]:
+                self._memory_rate_limits.pop(k, None)
+        if self.client is not None:
+            try:
+                for k in self.client.scan_iter(match=f"{prefix}*"):
+                    self.client.delete(k)
+            except Exception:
+                pass
 
 
 redis_manager = RedisManager()
