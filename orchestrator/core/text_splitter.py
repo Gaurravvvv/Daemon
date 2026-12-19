@@ -260,7 +260,7 @@ class TextSplitter:
         file_path: str,
         split_count: int = 10,
         rules: Dict[str, Any] = None,
-        compute_mode: str = "any",
+        compute_mode: str = "cpu_only",
     ) -> List[dict]:
         """Partition an unstructured corpus into document-aligned JSONL chunks in MinIO."""
         merged_rules = {**DEFAULT_TEXT_RULES, **(rules or {})}

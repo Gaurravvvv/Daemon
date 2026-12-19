@@ -160,8 +160,6 @@ def main():
             capabilities.append("model_training")
         if gpu_info["has_gpu"]:
             capabilities.extend(["image", "gpu"])
-        else:
-            capabilities.append("image")
 
         reg_payload = {
             "worker_id": consumer.worker_id,

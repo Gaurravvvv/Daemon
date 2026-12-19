@@ -243,8 +243,7 @@ export function formatWorkloadLabel(jobType?: string): string {
 
 export function formatComputeModeLabel(mode?: string): string {
   if (mode === "gpu_only") return "GPU Only (CUDA)";
-  if (mode === "cpu_only") return "CPU Only";
-  return "Any (Hybrid)";
+  return "CPU Only";
 }
 
 export function normalizeWorkloadCategory(

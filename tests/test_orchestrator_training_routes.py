@@ -297,7 +297,7 @@ def test_upload_preserves_model_training_on_csv_and_jsonl(training_route_env):
     assert jsonl_resp.status_code == 202
     text_job = fake_db.db.jobs.docs[1]
     assert text_job["job_type"] == "model_training"
-    assert text_job["compute_mode"] == "any"
+    assert text_job["compute_mode"] == "gpu_only"
     assert text_job["preset"] == "text_classifier"
     assert text_job["total_chunks"] == 4
     assert len(fake_rmq.published) == 2

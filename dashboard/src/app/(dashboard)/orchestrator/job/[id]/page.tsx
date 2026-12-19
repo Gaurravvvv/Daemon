@@ -103,8 +103,7 @@ function sanitizeWorkerKey(workerId: string): string {
 
 function formatComputeModeLabel(mode?: string): string {
   if (mode === "gpu_only") return "GPU Only (CUDA)";
-  if (mode === "cpu_only") return "CPU Only";
-  return "Any (Hybrid)";
+  return "CPU Only";
 }
 
 function normalizeWorkloadCategory(jobType?: string): "csv" | "text" | "training" | "image" {

@@ -3,6 +3,3 @@ boto3==1.43.55
 requests==2.34.2
 Pillow==11.1.0
 numpy>=1.26.4,<2.3.0
-cupy-cuda12x>=13.3.0,<15.0.0
-nvidia-cuda-nvrtc-cu12>=12.0.0,<13.0.0
-nvidia-cuda-runtime-cu12>=12.0.0,<13.0.0

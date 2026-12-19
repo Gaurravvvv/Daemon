@@ -328,7 +328,7 @@ export default function StudioLandingPage() {
                 <div className="lg:col-span-5 space-y-3">
                   <p className="micro-label text-primary">System Architecture</p>
                   <h2 className="text-2xl sm:text-3xl font-bold title-tight text-foreground">
-                    Zero-Copy Shard Routing Across Hybrid Nodes
+                    Zero-Copy Shard Routing Across CPU &amp; GPU Pools
                   </h2>
                   <p className="text-sm text-secondary leading-relaxed">
                     Control-plane coordination stays lightweight while worker

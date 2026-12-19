@@ -338,6 +338,13 @@ def _normalize_job_type(raw_type: str) -> str:
         detail=f"Unsupported job_type '{raw_type}'. Supported types: csv_cleaning, text_cleaning, model_training, image.",
     )
 
+
+def _resolve_compute_mode(normalized_type: str) -> str:
+    """Enforce strict compute mode per workload: CPU-only for cleaning, GPU-only for training and image."""
+    if normalized_type in ("model_training", "image"):
+        return "gpu_only"
+    return "cpu_only"
+
 # ── Helper to push events into MongoDB ──
 async def _emit_event(job_id: str, source: str, level: str, message: str, worker_id: str = None):
     """Store a real-time event in the job_events collection."""
@@ -422,6 +429,7 @@ async def get_job_preview(job_id: str, request: Request):
 @router.post("/jobs/submit", response_model=JobSubmitResponse, status_code=202)
 async def submit_job(job_request: JobSubmitRequest):
     normalized_type = _normalize_job_type(job_request.job_type)
+    resolved_compute_mode = _resolve_compute_mode(normalized_type)
     job_id = f"job-{uuid.uuid4().hex[:10]}"
     split_count = job_request.split_count or 10
     persisted_rules = job_request.rules if job_request.rules is not None else (job_request.parameters or {})
@@ -434,7 +442,7 @@ async def submit_job(job_request: JobSubmitRequest):
         "status": "partitioning",
         "pool_id": job_request.pool_id,
         "raw_data_url": job_request.raw_data_url,
-        "compute_mode": job_request.compute_mode,
+        "compute_mode": resolved_compute_mode,
         "progress": 0,
         "total_chunks": split_count,
         "completed_chunks": 0,
@@ -460,7 +468,7 @@ async def submit_job(job_request: JobSubmitRequest):
         job_type=normalized_type,
         parameters=job_request.parameters,
         split_count=split_count,
-        compute_mode=job_request.compute_mode,
+        compute_mode=resolved_compute_mode,
     )
     chunk_manifests = _build_chunk_manifests(tasks, default_round=1)
 
@@ -501,7 +509,7 @@ async def upload_and_submit(
     pool_id: str = Form(...),
     max_workers: Optional[int] = Form(None),
     split_count: Optional[int] = Form(None),
-    compute_mode: str = Form("any"),
+    compute_mode: str = Form("cpu_only"),
     password: Optional[str] = Form(None),
     rules_json: Optional[str] = Form(None),
     file: UploadFile = File(...),
@@ -517,6 +525,7 @@ async def upload_and_submit(
             normalized_type = "csv_cleaning"
         elif fname_lower.endswith((".jsonl", ".ndjson", ".txt")):
             normalized_type = "text_cleaning"
+    compute_mode = _resolve_compute_mode(normalized_type)
 
     # Validate rules_json upfront before staging artifacts
     cleaning_rules: Dict[str, Any] = {}
@@ -636,7 +645,7 @@ async def upload_and_submit(
 
         await db.db.jobs.insert_one(job_doc)
 
-        compute_label = {"gpu_only": "GPU Only", "cpu_only": "CPU Only", "any": "Hybrid"}.get(compute_mode, compute_mode)
+        compute_label = {"gpu_only": "GPU Only", "cpu_only": "CPU Only"}.get(compute_mode, "CPU Only")
         await _emit_event(job_id, "ORCHESTRATOR", "SYSTEM", f"Job '{job_name}' created [{compute_label}]. Slicing dataset into {partitions} partitions...")
 
         # 5. Partition the Job into Micro-Tasks

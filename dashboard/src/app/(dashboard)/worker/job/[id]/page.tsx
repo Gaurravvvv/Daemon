@@ -74,9 +74,6 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
   const [pollError, setPollError] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<"setup" | "telemetry">("setup");
-  const [execMode, setExecMode] = useState<"docker" | "native">("docker");
-  const [dockerTarget, setDockerTarget] = useState<"remote" | "local">("remote");
-  const [enableGpuFlag, setEnableGpuFlag] = useState(true);
 
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [copiedBuildCmd, setCopiedBuildCmd] = useState(false);
@@ -197,7 +194,8 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
   }, [events, activeTab]);
 
   const poolId = job?.pool_id || "public_pool";
-  const isTrainingJob = [
+  const normalizedJobType = (job?.job_type ?? "").toLowerCase().trim();
+  const isGpuWorkload = [
     "model_training",
     "training",
     "train",
@@ -205,10 +203,12 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
     "nn_training",
     "fedavg",
     "pytorch",
-  ].includes((job?.job_type ?? "").toLowerCase());
+    "image",
+    "image_processing",
+  ].includes(normalizedJobType);
 
-  const dockerImage = isTrainingJob ? "daemon-worker-train" : "daemon-worker";
-  const dockerBuildCmd = isTrainingJob
+  const dockerImage = isGpuWorkload ? "daemon-worker-train" : "daemon-worker";
+  const dockerBuildCmd = isGpuWorkload
     ? "docker build -f worker/Dockerfile.train -t daemon-worker-train ./worker"
     : "docker build -t daemon-worker ./worker";
 
@@ -221,33 +221,25 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
     networkInfo?.master_ip ||
     (!loopbackApi ? apiHost : null);
 
-  const canUseRemoteTarget = Boolean(resolvedMasterIp || !loopbackApi);
-  const remoteHost = resolvedMasterIp || apiHost || "host.docker.internal";
-  const remoteOrchestratorUrl =
+  const hasNetworkHost = Boolean(resolvedMasterIp || !loopbackApi);
+  const targetHost = resolvedMasterIp || apiHost || "host.docker.internal";
+  const orchestratorUrl =
     loopbackApi && resolvedMasterIp
       ? `http://${resolvedMasterIp}:8000`
       : API_BASE_URL;
 
   const isProdMode = networkInfo?.env?.toLowerCase() === "production";
   const rabbitCreds = isProdMode ? "<user>:<pass>" : "guest:guest";
-  const remoteRabbitUrl = `amqp://${rabbitCreds}@${remoteHost}:5672/`;
+  const rabbitUrl = `amqp://${rabbitCreds}@${targetHost}:5672/`;
 
-  const isRemoteSelected = dockerTarget === "remote" && canUseRemoteTarget;
   const authTokenFlag = isProdMode ? ' -e WORKER_AUTH_TOKEN="<worker-token>"' : "";
-  const minioHost = isRemoteSelected ? remoteHost : "host.docker.internal";
-  const minioFlag = !isProdMode ? ` -e MINIO_URL="http://${minioHost}:9090"` : "";
+  const minioFlag = !isProdMode ? ` -e MINIO_URL="http://${targetHost}:9090"` : "";
+  const gpuDockerFlag = isGpuWorkload ? "--gpus all " : "";
+  const localHostGatewayFlag = !hasNetworkHost
+    ? "--add-host=host.docker.internal:host-gateway "
+    : "";
 
-  const isGpuRequired = job?.compute_mode === "gpu_only";
-  const isCpuOnlyJob = job?.compute_mode === "cpu_only";
-  const useGpuInDocker = !isCpuOnlyJob && (isGpuRequired || enableGpuFlag);
-  const gpuDockerFlag = useGpuInDocker ? "--gpus all " : "";
-
-  const nativeCommand = "start_worker.bat";
-  const dockerCommand = isRemoteSelected
-    ? `docker run --rm -it ${gpuDockerFlag}-e ORCHESTRATOR_URL="${remoteOrchestratorUrl}" -e RABBITMQ_URL="${remoteRabbitUrl}"${minioFlag}${authTokenFlag} -e POOL_ID="${poolId}" ${dockerImage}`
-    : `docker run --rm -it ${gpuDockerFlag}--add-host=host.docker.internal:host-gateway -e ORCHESTRATOR_URL="http://host.docker.internal:8000" -e RABBITMQ_URL="amqp://${rabbitCreds}@host.docker.internal:5672/"${minioFlag}${authTokenFlag} -e POOL_ID="${poolId}" ${dockerImage}`;
-
-  const activeCommand = execMode === "docker" ? dockerCommand : nativeCommand;
+  const dockerCommand = `docker run --rm -it ${gpuDockerFlag}${localHostGatewayFlag}-e ORCHESTRATOR_URL="${orchestratorUrl}" -e RABBITMQ_URL="${rabbitUrl}"${minioFlag}${authTokenFlag} -e POOL_ID="${poolId}" ${dockerImage}`;
 
   const filteredEvents = events.filter((evt) => {
     const levelMatch =
@@ -263,7 +255,7 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
   });
 
   const copyCommand = () => {
-    navigator.clipboard?.writeText(activeCommand).catch(() => {
+    navigator.clipboard?.writeText(dockerCommand).catch(() => {
       /* ignore clipboard permission errors */
     });
     setCopiedCmd(true);
@@ -497,122 +489,48 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
                 </div>
               </div>
 
-              {/* Controls: Docker vs Native + Remote vs Local + GPU/CPU */}
               <div className="flex flex-wrap items-center gap-2">
-                <div className="flex items-center gap-1 bg-surface-container p-1 rounded-[8px] border border-border-base">
-                  <button
-                    type="button"
-                    onClick={() => setExecMode("docker")}
-                    className={`px-2.5 py-1 text-[11px] font-mono rounded-[6px] transition-all cursor-pointer ${
-                      execMode === "docker"
-                        ? "bg-primary text-on-primary font-bold shadow-xs"
-                        : "text-secondary hover:text-foreground"
-                    }`}
-                  >
-                    Docker
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setExecMode("native")}
-                    className={`px-2.5 py-1 text-[11px] font-mono rounded-[6px] transition-all cursor-pointer ${
-                      execMode === "native"
-                        ? "bg-primary text-on-primary font-bold shadow-xs"
-                        : "text-secondary hover:text-foreground"
-                    }`}
-                  >
-                    Native Script
-                  </button>
-                </div>
-
-                {execMode === "docker" && (
-                  <div className="flex items-center gap-1 bg-surface-container p-1 rounded-[8px] border border-border-base">
-                    <button
-                      type="button"
-                      disabled={!canUseRemoteTarget}
-                      onClick={() => setDockerTarget("remote")}
-                      className={`px-2.5 py-1 text-[11px] font-mono rounded-[6px] transition-all ${
-                        !canUseRemoteTarget
-                          ? "opacity-40 cursor-not-allowed text-secondary"
-                          : dockerTarget === "remote"
-                            ? "bg-surface text-primary border border-primary/40 font-bold cursor-pointer"
-                            : "text-secondary hover:text-foreground cursor-pointer"
-                      }`}
-                      title={
-                        resolvedMasterIp
-                          ? `Connect from another machine via ${resolvedMasterIp}`
-                          : "Remote IP unavailable"
-                      }
-                    >
-                      Remote ({remoteHost})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDockerTarget("local")}
-                      className={`px-2.5 py-1 text-[11px] font-mono rounded-[6px] transition-all cursor-pointer ${
-                        dockerTarget === "local" || !canUseRemoteTarget
-                          ? "bg-surface text-primary border border-primary/40 font-bold"
-                          : "text-secondary hover:text-foreground"
-                      }`}
-                    >
-                      Same Host
-                    </button>
-                  </div>
-                )}
-
-                {execMode === "docker" && !isGpuRequired && !isCpuOnlyJob && (
-                  <button
-                    type="button"
-                    onClick={() => setEnableGpuFlag((prev) => !prev)}
-                    className={`px-2.5 py-1.5 text-[11px] font-mono rounded-[8px] border transition-all inline-flex items-center gap-1.5 cursor-pointer ${
-                      useGpuInDocker
-                        ? "border-success-emerald/40 bg-success-emerald/10 text-success-emerald font-semibold"
-                        : "border-border-base bg-surface-container text-secondary hover:text-foreground"
-                    }`}
-                    title="Toggle --gpus all flag for machines with or without NVIDIA GPUs"
-                  >
-                    <CpuIcon className="text-[12px]" />
-                    <span>{useGpuInDocker ? "--gpus all" : "CPU Container"}</span>
-                  </button>
-                )}
+                <span className="ide-chip text-[10px] border-primary/40 text-primary">
+                  {isGpuWorkload ? "GPU Only · daemon-worker-train" : "CPU Only · daemon-worker"}
+                </span>
+                <span className="ide-chip text-[10px] text-secondary">
+                  Host: {targetHost}
+                </span>
               </div>
             </div>
 
-            {execMode === "docker" && (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="micro-label text-[10px] text-secondary">
-                    Step 1 &middot; Build Image Once (if not already built locally)
-                  </span>
-                  <button
-                    type="button"
-                    onClick={copyBuildCommand}
-                    className="px-2.5 py-1 text-[10px] font-mono border border-border-base hover:border-primary rounded-[6px] text-secondary hover:text-primary bg-surface-container inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-                  >
-                    {copiedBuildCmd ? (
-                      <>
-                        <CheckIcon className="text-[11px] text-success-emerald" />
-                        <span className="text-success-emerald">Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <CopyIcon className="text-[11px]" />
-                        <span>Copy Build</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-                <div className="px-3.5 py-2.5 bg-bg-subtle border border-border-base rounded-[10px] font-mono text-xs text-secondary select-all overflow-x-auto custom-scrollbar whitespace-nowrap">
-                  {dockerBuildCmd}
-                </div>
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="micro-label text-[10px] text-secondary">
+                  Step 1 &middot; Build Image Once (if not already built locally)
+                </span>
+                <button
+                  type="button"
+                  onClick={copyBuildCommand}
+                  className="px-2.5 py-1 text-[10px] font-mono border border-border-base hover:border-primary rounded-[6px] text-secondary hover:text-primary bg-surface-container inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  {copiedBuildCmd ? (
+                    <>
+                      <CheckIcon className="text-[11px] text-success-emerald" />
+                      <span className="text-success-emerald">Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <CopyIcon className="text-[11px]" />
+                      <span>Copy Build</span>
+                    </>
+                  )}
+                </button>
               </div>
-            )}
+              <div className="px-3.5 py-2.5 bg-bg-subtle border border-border-base rounded-[10px] font-mono text-xs text-secondary select-all overflow-x-auto custom-scrollbar whitespace-nowrap">
+                {dockerBuildCmd}
+              </div>
+            </div>
 
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="micro-label text-[10px] text-primary font-bold">
-                  {execMode === "docker"
-                    ? "Step 2 · Run Worker Container"
-                    : "Run Windows Batch Worker"}
+                  Step 2 &middot; Run Worker Container (Universal Command — Host &amp; Remote Nodes)
                 </span>
                 <button
                   type="button"
@@ -633,7 +551,7 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
                 </button>
               </div>
               <pre className="p-4 bg-bg-subtle border border-primary/30 rounded-[12px] font-mono text-xs text-foreground whitespace-pre-wrap break-all leading-relaxed select-all shadow-inner">
-                {activeCommand}
+                {dockerCommand}
               </pre>
             </div>
 
@@ -657,12 +575,12 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
                 <CpuIcon className="text-[16px] text-success-emerald shrink-0 mt-0.5" />
                 <div>
                   <span className="font-semibold text-foreground block">
-                    {isTrainingJob ? "GPU Training Image" : "Hybrid Processing Image"}
+                    {isGpuWorkload ? "GPU Compute Image (CUDA)" : "Lightweight CPU Image"}
                   </span>
                   <span className="leading-relaxed">
-                    {isTrainingJob
-                      ? "PyTorch + CUDA training tasks run exclusively on NVIDIA GPUs inside daemon-worker-train."
-                      : "Automatically uses GPU acceleration when CUDA drivers are present, or CPU fallback."}
+                    {isGpuWorkload
+                      ? "Model training and image processing run strictly on NVIDIA GPUs inside daemon-worker-train."
+                      : "CSV and unstructured text cleaning run strictly on CPU inside the slim daemon-worker container."}
                   </span>
                 </div>
               </div>

@@ -105,7 +105,7 @@ class CSVSplitter:
                         "chunk_index": current_chunk_idx,
                         "total_chunks": effective_splits,
                         "row_count": len(current_chunk_rows),
-                        "compute_mode": "any",
+                        "compute_mode": "cpu_only",
                         "retry_count": 0,
                         "rules": rules
                     }, storage)

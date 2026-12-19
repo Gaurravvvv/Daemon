@@ -6,6 +6,10 @@ import { getDocsUrl } from "@/lib/api";
 import { setStoredRole, useIsClient } from "@/lib/auth-role";
 import { StudioHeader } from "@/components/studio-header";
 import {
+  DeployModalProvider,
+  useDeployModal,
+} from "@/components/deploy-job-modal";
+import {
   ArrowLeftIcon,
   BookOpenIcon,
   CpuIcon,
@@ -13,26 +17,22 @@ import {
   DashboardIcon,
   LogOutIcon,
   MonitorIcon,
+  PlusIcon,
+  ServerIcon,
 } from "@/components/icons";
 
-export default function DashboardLayout({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
+function DashboardShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
-  const isClient = useIsClient();
+  const { openDeployModal } = useDeployModal();
   const isOrchestrator = pathname?.startsWith("/orchestrator") ?? false;
+  const isNodesRoute = pathname?.startsWith("/orchestrator/nodes") ?? false;
+  const isJobsRoute = isOrchestrator && !isNodesRoute;
 
   const handleSignOut = () => {
     setStoredRole(null);
     router.push("/");
   };
-
-  if (!isClient) {
-    return null;
-  }
 
   return (
     <>
@@ -77,16 +77,43 @@ export default function DashboardLayout({
 
           <div className="w-8 h-[1px] bg-border-base" />
 
-          <nav className="flex flex-col gap-2 flex-1">
+          <nav className="flex flex-col gap-2.5 flex-1">
             {isOrchestrator ? (
               <>
+                <button
+                  type="button"
+                  onClick={openDeployModal}
+                  className="w-10 h-10 rounded-[10px] border border-primary/40 bg-primary/15 text-primary hover:bg-primary hover:text-on-primary hover:border-primary shadow-sm flex items-center justify-center transition-all cursor-pointer"
+                  title="Quick Deploy Workload"
+                  aria-label="Quick Deploy Workload"
+                >
+                  <PlusIcon className="text-[18px]" />
+                </button>
+
                 <Link
                   href="/orchestrator"
-                  className="w-10 h-10 rounded-[10px] border bg-primary text-on-primary border-primary shadow-sm flex items-center justify-center transition-opacity hover:opacity-95"
-                  title="Orchestrator Console"
+                  className={`w-10 h-10 rounded-[10px] border flex items-center justify-center transition-all ${
+                    isJobsRoute
+                      ? "bg-primary text-on-primary border-primary shadow-sm"
+                      : "border-transparent text-secondary hover:text-primary hover:border-border-base hover:bg-surface-container"
+                  }`}
+                  title="Orchestrator Jobs"
                 >
                   <DashboardIcon className="text-[18px]" />
                 </Link>
+
+                <Link
+                  href="/orchestrator/nodes"
+                  className={`w-10 h-10 rounded-[10px] border flex items-center justify-center transition-all ${
+                    isNodesRoute
+                      ? "bg-primary text-on-primary border-primary shadow-sm"
+                      : "border-transparent text-secondary hover:text-primary hover:border-border-base hover:bg-surface-container"
+                  }`}
+                  title="Cluster Nodes Topology"
+                >
+                  <ServerIcon className="text-[18px]" />
+                </Link>
+
                 <a
                   href={getDocsUrl()}
                   target="_blank"
@@ -144,5 +171,23 @@ export default function DashboardLayout({
         </div>
       </div>
     </>
+  );
+}
+
+export default function DashboardLayout({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
+  const isClient = useIsClient();
+
+  if (!isClient) {
+    return null;
+  }
+
+  return (
+    <DeployModalProvider>
+      <DashboardShell>{children}</DashboardShell>
+    </DeployModalProvider>
   );
 }
