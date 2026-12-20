@@ -78,14 +78,20 @@ if errorlevel 1 (
     exit /b 1
 )
 
-:: 3. Start FastAPI Orchestrator Backend
+:: 3. Start Split Orchestrator Microservices (API :8000 + Coordinator :8001)
 echo.
 echo ===================================================
-echo [2/4] Starting FastAPI Orchestrator (Backend on 0.0.0.0:8000)...
+echo [2/4] Starting Orchestrator API (:8000) and Coordinator (:8001)...
 echo ===================================================
 call :free_port 8000
 if errorlevel 1 (
     echo [ERROR] Port 8000 is still occupied and could not be freed.
+    pause
+    exit /b 1
+)
+call :free_port 8001
+if errorlevel 1 (
+    echo [ERROR] Port 8001 is still occupied and could not be freed.
     pause
     exit /b 1
 )
@@ -96,9 +102,11 @@ if defined MINIO_PUBLIC_URL (
     echo [OK] Presigned MinIO public endpoint: %MINIO_PUBLIC_URL%
 )
 if defined VENV_ACTIVATE (
-    start "DaeMon Orchestrator" cmd /k "cd /d "%~dp0orchestrator" && call "%VENV_ACTIVATE%" && python -m uvicorn main:app --reload --host 0.0.0.0 --port 8000"
+    start "DaeMon Orchestrator API" cmd /k "cd /d "%~dp0orchestrator" && call "%VENV_ACTIVATE%" && set "ORCHESTRATOR_ROLE=api" && set "COORDINATOR_ASYNC_DISPATCH=true" && python -m uvicorn api_main:app --host 0.0.0.0 --port 8000"
+    start "DaeMon Orchestrator Coordinator" cmd /k "cd /d "%~dp0orchestrator" && call "%VENV_ACTIVATE%" && set "ORCHESTRATOR_ROLE=coordinator" && set "COORDINATOR_PORT=8001" && python -m uvicorn coordinator_main:app --host 0.0.0.0 --port 8001"
 ) else (
-    start "DaeMon Orchestrator" cmd /k "cd /d "%~dp0orchestrator" && python -m uvicorn main:app --reload --host 0.0.0.0 --port 8000"
+    start "DaeMon Orchestrator API" cmd /k "cd /d "%~dp0orchestrator" && set "ORCHESTRATOR_ROLE=api" && set "COORDINATOR_ASYNC_DISPATCH=true" && python -m uvicorn api_main:app --host 0.0.0.0 --port 8000"
+    start "DaeMon Orchestrator Coordinator" cmd /k "cd /d "%~dp0orchestrator" && set "ORCHESTRATOR_ROLE=coordinator" && set "COORDINATOR_PORT=8001" && python -m uvicorn coordinator_main:app --host 0.0.0.0 --port 8001"
 )
 
 :: 4. Start Next.js Dashboard Frontend
@@ -139,10 +147,11 @@ start chrome "http://localhost:5555" 2>nul || start "" "http://localhost:5555"
 echo.
 echo ===================================================
 echo  DaeMon Grid is now LIVE!
-echo  - Dashboard:    http://localhost:5555
-echo  - Orchestrator: http://localhost:8000/docs
-echo  - RabbitMQ:     http://localhost:15672 (guest/guest)
-echo  - MinIO:        http://localhost:9091 (Gaurav/password123)
+echo  - Dashboard:        http://localhost:5555
+echo  - Orchestrator API: http://localhost:8000/healthz
+echo  - Coordinator:      http://localhost:8001/healthz
+echo  - RabbitMQ:         http://localhost:15672 (guest/guest)
+echo  - MinIO:            http://localhost:9091 (Gaurav/password123)
 echo.
 echo  To start a worker node and process tasks, run:
 echo    start_worker.bat
@@ -152,9 +161,9 @@ exit /b 0
 
 :free_port
 set "TARGET_PORT=%~1"
-powershell -NoProfile -Command "$p = [int]%TARGET_PORT%; $portPids = @(Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | Where-Object { $_ -gt 0 }); if ($portPids.Count -gt 0) { Write-Host ('[..] Port ' + $p + ' is in use (PID ' + ($portPids -join ', ') + '). Freeing...'); foreach ($id in $portPids) { & taskkill /F /T /PID $id *> $null }; for ($i = 0; $i -lt 20; $i++) { Start-Sleep -Milliseconds 200; if (-not (Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue)) { Write-Host ('[OK] Port ' + $p + ' is now free.'); break } }; if (Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue) { Write-Host ('[ERROR] Could not free port ' + $p + '.'); exit 1 } }"
+powershell -NoProfile -Command "$p = [int]%TARGET_PORT%; $portPids = @(Get-NetTCPConnection -LocalPort $p -State Listen,Bound -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | Where-Object { $_ -gt 0 }); if ($portPids.Count -gt 0) { Write-Host ('[..] Port ' + $p + ' is in use (PID ' + ($portPids -join ', ') + '). Freeing...'); foreach ($id in $portPids) { & taskkill /F /T /PID $id *> $null }; for ($i = 0; $i -lt 20; $i++) { Start-Sleep -Milliseconds 200; if (-not (Get-NetTCPConnection -LocalPort $p -State Listen,Bound -ErrorAction SilentlyContinue)) { Write-Host ('[OK] Port ' + $p + ' is now free.'); break } }; if (Get-NetTCPConnection -LocalPort $p -State Listen,Bound -ErrorAction SilentlyContinue) { Write-Host ('[ERROR] Could not free port ' + $p + '.'); exit 1 } }"
 exit /b %errorlevel%
 
 :verify_orchestrator_reqs
-python -c "import importlib.metadata as m, re, sys; req_file = sys.argv[1]; installed = {re.sub(r'[-_.]+', '-', (d.metadata['Name'] or '')).lower() for d in m.distributions()}; missing = []; [missing.append(pkg) for line in open(req_file, encoding='utf-8') for s in [line.split('#', 1)[0].strip()] if s for pkg in [re.split(r'[=<>~;\[]|' + chr(33), s.split(';', 1)[0], maxsplit=1)[0].strip()] if pkg and re.sub(r'[-_.]+', '-', pkg).lower() not in installed]; (print('[MISSING] Packages not installed in venv: ' + ', '.join(missing)), sys.exit(1)) if missing else None; import fastapi, uvicorn, motor, pydantic, pydantic_settings, redis, pika, boto3, dotenv, numpy, torch, PIL; print('[OK] Verified ' + str(len(installed)) + ' venv packages (including torch ' + torch.__version__ + ').')" "%~dp0orchestrator\requirements.txt"
+python -c "import importlib.metadata as m, re, sys; req_file = sys.argv[1]; installed = {re.sub(r'[-_.]+', '-', (d.metadata['Name'] or '')).lower() for d in m.distributions()}; missing = []; [missing.append(pkg) for line in open(req_file, encoding='utf-8') for s in [line.split('#', 1)[0].strip()] if s for pkg in [re.split(r'[=<>~;\[]|' + chr(33), s.split(';', 1)[0], maxsplit=1)[0].strip()] if pkg and re.sub(r'[-_.]+', '-', pkg).lower() not in installed]; (print('[MISSING] Packages not installed in venv: ' + ', '.join(missing)), sys.exit(1)) if missing else None; import fastapi, uvicorn, motor, pydantic, pydantic_settings, redis, pika, boto3, dotenv, numpy, torch, PIL, jwt, httpx, email_validator; print('[OK] Verified ' + str(len(installed)) + ' venv packages (including torch ' + torch.__version__ + ').')" "%~dp0orchestrator\requirements.txt"
 exit /b %errorlevel%

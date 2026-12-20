@@ -142,39 +142,25 @@ def streaming_env(monkeypatch):
     fake_storage = _StreamingFakeStorage()
     fake_rmq = _FakeRabbitMQ()
 
-    orig_routes_db = routes_mod.db
-    orig_agg_db = agg_mod.db
-    orig_db_attr = db.db
-    orig_routes_storage = routes_mod.storage
-    orig_agg_storage = agg_mod.storage
-    orig_csv_storage = csv_splitter_mod.storage
-    orig_text_storage = text_splitter_mod.storage
-    orig_rmq = routes_mod.rabbitmq_client
+    monkeypatch.setattr(routes_mod, "db", fake_db)
+    monkeypatch.setattr(agg_mod, "db", fake_db)
+    monkeypatch.setattr(db, "db", fake_db.db)
+    monkeypatch.setattr(routes_mod, "storage", fake_storage)
+    monkeypatch.setattr(agg_mod, "storage", fake_storage)
+    monkeypatch.setattr(csv_splitter_mod, "storage", fake_storage)
+    monkeypatch.setattr(text_splitter_mod, "storage", fake_storage)
+    monkeypatch.setattr(routes_mod, "rabbitmq_client", fake_rmq)
 
-    routes_mod.db = fake_db
-    agg_mod.db = fake_db
-    db.db = fake_db.db
-    routes_mod.storage = fake_storage
-    agg_mod.storage = fake_storage
-    csv_splitter_mod.storage = fake_storage
-    text_splitter_mod.storage = fake_storage
-    routes_mod.rabbitmq_client = fake_rmq
+    monkeypatch.setenv("API_AUTH_TOKEN", "streaming-test-api-token-1234")
+    reset_settings_cache()
 
     app = FastAPI()
     app.include_router(api_router)
-    client = TestClient(app)
+    client = TestClient(app, headers={"X-API-Token": "streaming-test-api-token-1234"})
 
     try:
         yield client, fake_db, fake_storage, fake_rmq
     finally:
-        routes_mod.db = orig_routes_db
-        agg_mod.db = orig_agg_db
-        db.db = orig_db_attr
-        routes_mod.storage = orig_routes_storage
-        agg_mod.storage = orig_agg_storage
-        csv_splitter_mod.storage = orig_csv_storage
-        text_splitter_mod.storage = orig_text_storage
-        routes_mod.rabbitmq_client = orig_rmq
         reset_settings_cache()
 
 
@@ -282,6 +268,12 @@ def test_aggregator_disk_stitch_and_streaming_download(streaming_env):
 
     # 3. Fallback dynamic ZIP via SpooledTemporaryFile when master ZIP does not exist
     dyn_job_id = "job-stream-dyn"
+    asyncio.run(fake_db.db.jobs.insert_one({
+        "job_id": dyn_job_id,
+        "job_name": "Dynamic Stream ZIP",
+        "job_type": "text_cleaning",
+        "status": "completed",
+    }))
     fake_storage.upload_bytes(b"chunk zero bytes", f"{dyn_job_id}/results/part_0.txt")
     fake_storage.upload_bytes(b"chunk one bytes", f"{dyn_job_id}/results/part_1.txt")
     dyn_resp = client.get(f"/api/v1/jobs/{dyn_job_id}/download")

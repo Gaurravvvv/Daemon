@@ -17,9 +17,11 @@ import {
   type JobDetail,
   type JobStatus,
   type WorkerNode,
+  formatApiErrorDetail,
   formatWorkloadLabel,
 } from "@/lib/types";
 import {
+  AlertCircleIcon,
   ArrowLeftIcon,
   LayersIcon,
   PlusIcon,
@@ -33,6 +35,7 @@ function statusChipClasses(status?: JobStatus): string {
     case "processing":
       return "border-success-emerald/40 text-success-emerald bg-success-emerald/10";
     case "partitioning":
+    case "stitching":
       return "border-accent-indigo/40 text-accent-indigo bg-accent-indigo/10";
     case "failed":
       return "border-error-crimson/40 text-error-crimson bg-error-crimson/10";
@@ -47,6 +50,7 @@ function ClusterTaskVisualizerContent({ jobId }: { jobId: string }) {
 
   const [job, setJob] = useState<JobDetail | null>(isDemo ? DEMO_CLUSTER_JOB : null);
   const [workers, setWorkers] = useState<WorkerNode[]>([]);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [extraSimNodes, setExtraSimNodes] = useState<ClusterVisNode[]>([]);
   const [visibleCount, setVisibleCount] = useState<number>(isDemo ? 1 : 0);
   const [replaySeed, setReplaySeed] = useState<number>(0);
@@ -55,14 +59,24 @@ function ClusterTaskVisualizerContent({ jobId }: { jobId: string }) {
   useEffect(() => {
     if (isDemo) return;
     let cancelled = false;
+    let inFlight = false;
+    let activeController: AbortController | null = null;
 
     const loadTask = async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
+      activeController = new AbortController();
       try {
         const [jobRes, workersRes] = await Promise.allSettled([
-          apiFetch(`/api/v1/jobs/${jobId}`, { jobId }),
-          apiFetch("/api/v1/workers"),
+          apiFetch(`/api/v1/jobs/${jobId}`, {
+            jobId,
+            signal: activeController.signal,
+          }),
+          apiFetch("/api/v1/workers", { signal: activeController.signal }),
         ]);
         if (cancelled) return;
+
+        let nextError: string | null = null;
 
         if (jobRes.status === "fulfilled") {
           if (jobRes.value.status === 404) {
@@ -74,19 +88,51 @@ function ClusterTaskVisualizerContent({ jobId }: { jobId: string }) {
             if (!cancelled) {
               setJob(jdata);
             }
+          } else {
+            let detail: unknown = null;
+            try {
+              const errBody = (await jobRes.value.json()) as { detail?: unknown };
+              detail = errBody?.detail;
+            } catch {
+              detail = null;
+            }
+            nextError = formatApiErrorDetail(
+              detail,
+              `Failed to load task topology (HTTP ${jobRes.value.status}).`
+            );
+          }
+        } else if (
+          !(
+            jobRes.reason instanceof DOMException &&
+            jobRes.reason.name === "AbortError"
+          )
+        ) {
+          nextError = "Unable to reach orchestrator API for task topology.";
+        }
+
+        if (workersRes.status === "fulfilled") {
+          if (workersRes.value.ok) {
+            const wdata = (await workersRes.value.json()) as {
+              workers?: WorkerNode[];
+            };
+            if (!cancelled) {
+              setWorkers(Array.isArray(wdata.workers) ? wdata.workers : []);
+            }
+          } else if (!nextError) {
+            nextError = `Worker inventory returned HTTP ${workersRes.value.status}.`;
           }
         }
 
-        if (workersRes.status === "fulfilled" && workersRes.value.ok) {
-          const wdata = (await workersRes.value.json()) as {
-            workers?: WorkerNode[];
-          };
-          if (!cancelled) {
-            setWorkers(Array.isArray(wdata.workers) ? wdata.workers : []);
-          }
+        if (!cancelled) {
+          setFetchError(nextError);
         }
       } catch {
-        /* ignore transient polling errors */
+        if (!cancelled) {
+          setFetchError("Unable to reach orchestrator API. Retrying...");
+        }
+      } finally {
+        inFlight = false;
+        activeController = null;
       }
     };
 
@@ -94,6 +140,7 @@ function ClusterTaskVisualizerContent({ jobId }: { jobId: string }) {
     const timer = setInterval(loadTask, 3000);
     return () => {
       cancelled = true;
+      activeController?.abort();
       clearInterval(timer);
     };
   }, [isDemo, jobId, router]);
@@ -170,7 +217,11 @@ function ClusterTaskVisualizerContent({ jobId }: { jobId: string }) {
                         : "w-1.5 h-1.5 rounded-full bg-current opacity-60"
                     }
                   />
-                  <span>{String(job?.status || "processing").toUpperCase()}</span>
+                  <span>
+                    {job?.status === "stitching"
+                      ? "STITCHING DELIVERABLES..."
+                      : String(job?.status || "processing").toUpperCase()}
+                  </span>
                 </span>
                 <span className="ide-chip text-[10px] text-secondary">
                   {job ? formatWorkloadLabel(job.job_type) : "--"}
@@ -215,6 +266,13 @@ function ClusterTaskVisualizerContent({ jobId }: { jobId: string }) {
             )}
           </div>
         </div>
+
+        {fetchError && (
+          <div className="mt-3 p-2.5 bg-error-crimson/10 border border-error-crimson/30 rounded-[8px] text-xs font-mono text-error-crimson flex items-center gap-2">
+            <AlertCircleIcon className="text-[15px] shrink-0" />
+            <span>{fetchError}</span>
+          </div>
+        )}
       </section>
 
       {/* Main Animated Cluster Canvas */}

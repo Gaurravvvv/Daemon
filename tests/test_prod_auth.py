@@ -19,6 +19,7 @@ from api.routes import router as api_router
 from core.config import reset_settings_cache
 from core.security import (
     create_job_access_token,
+    create_user_jwt,
     hash_password,
     verify_job_access_token,
     verify_password_hash,
@@ -233,10 +234,17 @@ def test_job_access_token_lifecycle(monkeypatch):
 def test_upload_hashes_password_and_guards_job_routes(auth_client, monkeypatch):
     client, fake_db, fake_storage, _ = auth_client
     monkeypatch.setenv("API_AUTH_TOKEN", "operator-secret-token-1234")
+    monkeypatch.setenv("JWT_SECRET_KEY", "unit-test-jwt-secret-at-least-32-chars-long")
     reset_settings_cache()
+
+    owner_jwt, _ = create_user_jwt({"user_id": "usr-owner", "email": "owner@example.com"})
+    other_jwt, _ = create_user_jwt({"user_id": "usr-other", "email": "other@example.com"})
+    owner_headers = {"Authorization": f"Bearer {owner_jwt}"}
+    other_headers = {"Authorization": f"Bearer {other_jwt}"}
 
     resp = client.post(
         "/api/v1/jobs/upload_and_submit",
+        headers=owner_headers,
         data={
             "job_name": "Protected Text Job",
             "job_type": "text_cleaning",
@@ -253,11 +261,20 @@ def test_upload_hashes_password_and_guards_job_routes(auth_client, monkeypatch):
     assert stored["password"].startswith("pbkdf2_sha256$260000$")
     assert stored["password"] != "team-password-42"
 
-    # Password is never exposed on list/detail endpoints
-    assert "password" not in client.get("/api/v1/jobs").json()["jobs"][0]
-    detail = client.get(f"/api/v1/jobs/{job_id}").json()
-    assert "password" not in detail
-    assert detail["requires_password"] is True
+    # Unauthenticated list/detail are rejected
+    assert client.get("/api/v1/jobs").status_code == 401
+    assert client.get(f"/api/v1/jobs/{job_id}").status_code == 401
+
+    # Password is never exposed on list/detail endpoints; non-owner sees requires_password
+    listed = client.get("/api/v1/jobs", headers=other_headers).json()["jobs"][0]
+    assert "password" not in listed
+    assert listed["requires_password"] is True
+    assert "creator_email" not in listed
+
+    # Owner detail returns job without password hash
+    owner_detail = client.get(f"/api/v1/jobs/{job_id}", headers=owner_headers).json()
+    assert "password" not in owner_detail
+    assert owner_detail["requires_password"] is True
 
     # Stage deliverable ZIP in fake storage
     zip_buf = io.BytesIO()
@@ -265,14 +282,17 @@ def test_upload_hashes_password_and_guards_job_routes(auth_client, monkeypatch):
         zf.writestr("cleaned.jsonl", '{"text":"clean"}\n')
     fake_storage.objects[f"{job_id}/results/{job_id}_master_results.zip"] = zip_buf.getvalue()
 
-    # Protected endpoints must reject unauthenticated callers
+    # Protected endpoints must reject callers without job access credentials
     for endpoint in (
+        f"/api/v1/jobs/{job_id}",
+        f"/api/v1/jobs/{job_id}/events",
         f"/api/v1/jobs/{job_id}/preview",
         f"/api/v1/jobs/{job_id}/results",
         f"/api/v1/jobs/{job_id}/download",
         f"/api/v1/jobs/{job_id}/report.json",
     ):
         assert client.get(endpoint).status_code == 401
+        assert client.get(endpoint, headers=other_headers).status_code == 401
 
     # Wrong password returns 401; valid password returns signed access_token
     bad_pw = client.post(f"/api/v1/jobs/{job_id}/verify_password", json={"password": "wrong"})
@@ -286,12 +306,12 @@ def test_upload_hashes_password_and_guards_job_routes(auth_client, monkeypatch):
     assert good_body["expires_in"] > 0
 
     # Access via ?access_token=, X-Job-Token, X-Job-Password, and operator X-API-Token
-    assert client.get(f"/api/v1/jobs/{job_id}/download?access_token={access_token}").status_code == 200
-    assert client.get(f"/api/v1/jobs/{job_id}/report.json", headers={"X-Job-Token": access_token}).status_code == 200
-    assert client.get(f"/api/v1/jobs/{job_id}/preview", headers={"X-Job-Password": "team-password-42"}).status_code == 200
+    assert client.get(f"/api/v1/jobs/{job_id}/download?access_token={access_token}", headers=other_headers).status_code == 200
+    assert client.get(f"/api/v1/jobs/{job_id}/report.json", headers={**other_headers, "X-Job-Token": access_token}).status_code == 200
+    assert client.get(f"/api/v1/jobs/{job_id}/preview", headers={**other_headers, "X-Job-Password": "team-password-42"}).status_code == 200
     assert client.get(f"/api/v1/jobs/{job_id}/results", headers={"X-API-Token": "operator-secret-token-1234"}).status_code == 200
 
-    # Unprotected job remains open with no credentials
+    # Unprotected job remains accessible to any authenticated user
     fake_db.db.jobs.docs.append({
         "_id": "oid-open",
         "job_id": "job-open-1",
@@ -299,8 +319,8 @@ def test_upload_hashes_password_and_guards_job_routes(auth_client, monkeypatch):
         "job_type": "text_cleaning",
         "status": "completed",
     })
-    assert client.get("/api/v1/jobs/job-open-1/preview").status_code == 200
-    assert client.get("/api/v1/jobs/job-open-1/report.json").status_code == 200
+    assert client.get("/api/v1/jobs/job-open-1/preview", headers=other_headers).status_code == 200
+    assert client.get("/api/v1/jobs/job-open-1/report.json", headers=other_headers).status_code == 200
 
 
 def test_admin_and_worker_route_auth_guards(auth_client, monkeypatch):
@@ -376,6 +396,9 @@ def test_sanitized_503_middleware_hides_internals_and_checks_cors(monkeypatch):
     monkeypatch.setenv("MINIO_SECRET_KEY", "prod_secret_key_1234")
     monkeypatch.setenv("API_AUTH_TOKEN", "api_prod_token_1234567890")
     monkeypatch.setenv("WORKER_AUTH_TOKEN", "worker_prod_token_1234567890")
+    monkeypatch.setenv("JWT_SECRET_KEY", "jwt_prod_secret_key_at_least_32_characters_long")
+    monkeypatch.setenv("JOB_TOKEN_SECRET", "job_prod_hmac_secret_at_least_32_characters_long")
+    monkeypatch.setenv("FRONTEND_URL", "https://trusted.example.com")
     monkeypatch.setenv("CORS_ORIGINS", "https://trusted.example.com")
     reset_settings_cache()
 
@@ -395,7 +418,10 @@ def test_sanitized_503_middleware_hides_internals_and_checks_cors(monkeypatch):
         routes_mod.db = _ExplodingWrapper()
         client = TestClient(prod_main.app, raise_server_exceptions=False)
 
-        evil_resp = client.get("/api/v1/jobs", headers={"Origin": "https://evil.example.com"})
+        evil_resp = client.get(
+            "/api/v1/jobs",
+            headers={"Origin": "https://evil.example.com", "X-API-Token": "api_prod_token_1234567890"},
+        )
         assert evil_resp.status_code == 503
         assert evil_resp.json() == {"detail": "Service temporarily unavailable"}
         assert "RuntimeError" not in evil_resp.text
@@ -403,7 +429,10 @@ def test_sanitized_503_middleware_hides_internals_and_checks_cors(monkeypatch):
         assert "internal-db" not in evil_resp.text
         assert "access-control-allow-origin" not in {k.lower() for k in evil_resp.headers.keys()}
 
-        trusted_resp = client.get("/api/v1/jobs", headers={"Origin": "https://trusted.example.com"})
+        trusted_resp = client.get(
+            "/api/v1/jobs",
+            headers={"Origin": "https://trusted.example.com", "X-API-Token": "api_prod_token_1234567890"},
+        )
         assert trusted_resp.status_code == 503
         assert trusted_resp.json() == {"detail": "Service temporarily unavailable"}
         assert trusted_resp.headers.get("access-control-allow-origin") == "https://trusted.example.com"
@@ -419,6 +448,9 @@ def test_sanitized_503_middleware_hides_internals_and_checks_cors(monkeypatch):
             "MINIO_SECRET_KEY",
             "API_AUTH_TOKEN",
             "WORKER_AUTH_TOKEN",
+            "JWT_SECRET_KEY",
+            "JOB_TOKEN_SECRET",
+            "FRONTEND_URL",
             "CORS_ORIGINS",
         ):
             monkeypatch.delenv(key, raising=False)

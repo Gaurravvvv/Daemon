@@ -147,6 +147,7 @@ class _FakeRabbitMQ:
 def phase5_env(monkeypatch):
     for key in ("DAEMON_ENV", "API_AUTH_TOKEN", "WORKER_AUTH_TOKEN", "JOB_TOKEN_SECRET"):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("API_AUTH_TOKEN", "phase5-test-api-token-123456")
     reset_settings_cache()
 
     fake_db = _FakeDBWrapper()
@@ -165,7 +166,7 @@ def phase5_env(monkeypatch):
 
     app = FastAPI()
     app.include_router(api_router)
-    yield TestClient(app), fake_db, fake_storage, fake_rmq
+    yield TestClient(app, headers={"X-API-Token": "phase5-test-api-token-123456"}), fake_db, fake_storage, fake_rmq
     reset_settings_cache()
 
 

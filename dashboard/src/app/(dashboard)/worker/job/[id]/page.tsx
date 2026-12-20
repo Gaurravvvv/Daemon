@@ -32,6 +32,7 @@ function statusChipClasses(status?: JobStatus): string {
     case "processing":
       return "border-success-emerald/40 text-success-emerald bg-success-emerald/10";
     case "partitioning":
+    case "stitching":
       return "border-accent-indigo/40 text-accent-indigo bg-accent-indigo/10";
     case "completed":
       return "border-primary/40 text-primary bg-primary/10";
@@ -86,10 +87,18 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
   // Poll job detail (redirects to /worker on 404)
   useEffect(() => {
     let cancelled = false;
+    let inFlight = false;
+    let activeController: AbortController | null = null;
 
     const fetchJob = async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
+      activeController = new AbortController();
       try {
-        const res = await apiFetch(`/api/v1/jobs/${jobId}`, { jobId });
+        const res = await apiFetch(`/api/v1/jobs/${jobId}`, {
+          jobId,
+          signal: activeController.signal,
+        });
         if (cancelled) return;
 
         if (res.status === 404) {
@@ -114,10 +123,13 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
         if (cancelled) return;
         setJob(data);
         setPollError(null);
-      } catch {
-        if (!cancelled) {
+      } catch (err) {
+        if (!cancelled && !(err instanceof DOMException && err.name === "AbortError")) {
           setPollError("Unable to reach orchestrator API. Retrying...");
         }
+      } finally {
+        inFlight = false;
+        activeController = null;
       }
     };
 
@@ -125,6 +137,7 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
     const interval = setInterval(fetchJob, 3000);
     return () => {
       cancelled = true;
+      activeController?.abort();
       clearInterval(interval);
     };
   }, [jobId, router]);
@@ -132,10 +145,18 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
   // Poll telemetry events with deduplication
   useEffect(() => {
     let cancelled = false;
+    let inFlight = false;
+    let activeController: AbortController | null = null;
 
     const fetchEvents = async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
+      activeController = new AbortController();
       try {
-        const res = await apiFetch(`/api/v1/jobs/${jobId}/events`, { jobId });
+        const res = await apiFetch(`/api/v1/jobs/${jobId}/events`, {
+          jobId,
+          signal: activeController.signal,
+        });
         if (cancelled || !res.ok) return;
         const data = (await res.json()) as { events?: EventLog[] };
         if (cancelled || !Array.isArray(data.events)) return;
@@ -157,6 +178,9 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
         });
       } catch {
         /* ignore transient telemetry poll failures */
+      } finally {
+        inFlight = false;
+        activeController = null;
       }
     };
 
@@ -164,6 +188,7 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
     const interval = setInterval(fetchEvents, 2000);
     return () => {
       cancelled = true;
+      activeController?.abort();
       clearInterval(interval);
     };
   }, [jobId]);
@@ -171,7 +196,8 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
   // Fetch Tailscale/LAN IP & env info once per jobId
   useEffect(() => {
     let cancelled = false;
-    apiFetch("/api/v1/network-info")
+    const controller = new AbortController();
+    apiFetch("/api/v1/network-info", { signal: controller.signal })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: WorkerNetworkInfo | null) => {
         if (!cancelled && data) {
@@ -183,6 +209,7 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [jobId]);
 
@@ -207,13 +234,26 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
     "image_processing",
   ].includes(normalizedJobType);
 
-  const dockerImage = isGpuWorkload ? "daemon-worker-train" : "daemon-worker";
-  const dockerBuildCmd = isGpuWorkload
-    ? "docker build -f worker/Dockerfile.train -t daemon-worker-train ./worker"
-    : "docker build -t daemon-worker ./worker";
+  const cpuImage =
+    process.env.NEXT_PUBLIC_WORKER_IMAGE?.trim() || "daemon-worker";
+  const gpuImage =
+    process.env.NEXT_PUBLIC_WORKER_TRAIN_IMAGE?.trim() || "daemon-worker-train";
+  const dockerImage = isGpuWorkload ? gpuImage : cpuImage;
+  const isRegistryImage = dockerImage.includes("/");
+  const dockerBuildCmd = isRegistryImage
+    ? `docker pull ${dockerImage}`
+    : isGpuWorkload
+      ? `docker build -f worker/Dockerfile.train -t ${gpuImage} ./worker`
+      : `docker build -t ${cpuImage} ./worker`;
 
+  const originFallback =
+    typeof window !== "undefined" ? window.location.origin : "";
+  const effectiveApiBase = API_BASE_URL || originFallback;
   const loopbackApi = isLoopbackApiBase();
-  const apiHost = useMemo(() => getHostnameFromUrl(API_BASE_URL), []);
+  const apiHost = useMemo(
+    () => getHostnameFromUrl(effectiveApiBase),
+    [effectiveApiBase]
+  );
 
   const resolvedMasterIp =
     networkInfo?.tailscale_ip ||
@@ -226,18 +266,31 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
   const orchestratorUrl =
     loopbackApi && resolvedMasterIp
       ? `http://${resolvedMasterIp}:8000`
-      : API_BASE_URL;
+      : effectiveApiBase;
 
-  const isProdMode = networkInfo?.env?.toLowerCase() === "production";
+  const isProdMode =
+    Boolean(networkInfo?.cloud_mode) ||
+    networkInfo?.env?.toLowerCase() === "production";
+  const cloudRabbitUrl = networkInfo?.worker_rabbitmq_url?.trim() || null;
   const rabbitCreds = isProdMode ? "<user>:<pass>" : "guest:guest";
-  const rabbitUrl = `amqp://${rabbitCreds}@${targetHost}:5672/`;
+  const rabbitUrl =
+    cloudRabbitUrl || `amqp://${rabbitCreds}@${targetHost}:5672/`;
 
-  const authTokenFlag = isProdMode ? ' -e WORKER_AUTH_TOKEN="<worker-token>"' : "";
-  const minioFlag = !isProdMode ? ` -e MINIO_URL="http://${targetHost}:9090"` : "";
+  const workerAuthToken = networkInfo?.worker_auth_token?.trim() || null;
+  const authTokenFlag = workerAuthToken
+    ? ` -e WORKER_AUTH_TOKEN="${workerAuthToken}"`
+    : isProdMode
+      ? ' -e WORKER_AUTH_TOKEN="<worker-token>"'
+      : "";
+  const minioFlag =
+    !isProdMode && !cloudRabbitUrl
+      ? ` -e MINIO_URL="http://${targetHost}:9090"`
+      : "";
   const gpuDockerFlag = isGpuWorkload ? "--gpus all " : "";
-  const localHostGatewayFlag = !hasNetworkHost
-    ? "--add-host=host.docker.internal:host-gateway "
-    : "";
+  const localHostGatewayFlag =
+    !hasNetworkHost && !cloudRabbitUrl
+      ? "--add-host=host.docker.internal:host-gateway "
+      : "";
 
   const dockerCommand = `docker run --rm -it ${gpuDockerFlag}${localHostGatewayFlag}-e ORCHESTRATOR_URL="${orchestratorUrl}" -e RABBITMQ_URL="${rabbitUrl}"${minioFlag}${authTokenFlag} -e POOL_ID="${poolId}" ${dockerImage}`;
 
@@ -321,7 +374,11 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
                           : "w-1.5 h-1.5 rounded-full bg-current opacity-70"
                       }
                     />
-                    <span>{String(job.status || "processing").toUpperCase()}</span>
+                    <span>
+                      {job.status === "stitching"
+                        ? "STITCHING DELIVERABLES..."
+                        : String(job.status || "processing").toUpperCase()}
+                    </span>
                   </span>
                 )}
                 <span className="ide-chip text-[10px] text-secondary">{poolId}</span>
@@ -491,46 +548,82 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
 
               <div className="flex flex-wrap items-center gap-2">
                 <span className="ide-chip text-[10px] border-primary/40 text-primary">
-                  {isGpuWorkload ? "GPU Only · daemon-worker-train" : "CPU Only · daemon-worker"}
+                  {isGpuWorkload
+                    ? `GPU Only · ${gpuImage}`
+                    : `CPU Only · ${cpuImage}`}
                 </span>
                 <span className="ide-chip text-[10px] text-secondary">
-                  Host: {targetHost}
+                  {cloudRabbitUrl ? "CloudAMQP TLS" : `Host: ${targetHost}`}
                 </span>
               </div>
             </div>
 
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="micro-label text-[10px] text-secondary">
-                  Step 1 &middot; Build Image Once (if not already built locally)
-                </span>
-                <button
-                  type="button"
-                  onClick={copyBuildCommand}
-                  className="px-2.5 py-1 text-[10px] font-mono border border-border-base hover:border-primary rounded-[6px] text-secondary hover:text-primary bg-surface-container inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-                >
-                  {copiedBuildCmd ? (
-                    <>
-                      <CheckIcon className="text-[11px] text-success-emerald" />
-                      <span className="text-success-emerald">Copied</span>
-                    </>
-                  ) : (
-                    <>
-                      <CopyIcon className="text-[11px]" />
-                      <span>Copy Build</span>
-                    </>
-                  )}
-                </button>
+            {!isRegistryImage ? (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="micro-label text-[10px] text-secondary">
+                    Step 1 &middot; Build Image Once (if not already built locally)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={copyBuildCommand}
+                    className="px-2.5 py-1 text-[10px] font-mono border border-border-base hover:border-primary rounded-[6px] text-secondary hover:text-primary bg-surface-container inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    {copiedBuildCmd ? (
+                      <>
+                        <CheckIcon className="text-[11px] text-success-emerald" />
+                        <span className="text-success-emerald">Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <CopyIcon className="text-[11px]" />
+                        <span>Copy Build</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <div className="px-3.5 py-2.5 bg-bg-subtle border border-border-base rounded-[10px] font-mono text-xs text-secondary select-all overflow-x-auto custom-scrollbar whitespace-nowrap">
+                  {dockerBuildCmd}
+                </div>
               </div>
-              <div className="px-3.5 py-2.5 bg-bg-subtle border border-border-base rounded-[10px] font-mono text-xs text-secondary select-all overflow-x-auto custom-scrollbar whitespace-nowrap">
-                {dockerBuildCmd}
+            ) : (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="micro-label text-[10px] text-secondary">
+                    Step 1 &middot; Pull Published Registry Image (Optional &mdash; docker run pulls automatically)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={copyBuildCommand}
+                    className="px-2.5 py-1 text-[10px] font-mono border border-border-base hover:border-primary rounded-[6px] text-secondary hover:text-primary bg-surface-container inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    {copiedBuildCmd ? (
+                      <>
+                        <CheckIcon className="text-[11px] text-success-emerald" />
+                        <span className="text-success-emerald">Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <CopyIcon className="text-[11px]" />
+                        <span>Copy Pull</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <div className="px-3.5 py-2.5 bg-bg-subtle border border-border-base rounded-[10px] font-mono text-xs text-secondary select-all overflow-x-auto custom-scrollbar whitespace-nowrap">
+                  {dockerBuildCmd}
+                </div>
               </div>
-            </div>
+            )}
 
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="micro-label text-[10px] text-primary font-bold">
-                  Step 2 &middot; Run Worker Container (Universal Command — Host &amp; Remote Nodes)
+                  Step 2 &middot; Run Worker Container (
+                  {cloudRabbitUrl
+                    ? "Readymade Cloud Command"
+                    : "Universal Command — Host & Remote Nodes"}
+                  )
                 </span>
                 <button
                   type="button"
@@ -561,12 +654,18 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
                 <ShieldCheckIcon className="text-[16px] text-primary shrink-0 mt-0.5" />
                 <div>
                   <span className="font-semibold text-foreground block">
-                    {isProdMode ? "Production Auth Required" : "LAN / Tailscale Ready"}
+                    {cloudRabbitUrl && workerAuthToken
+                      ? "1-Click Cloud Worker Ready"
+                      : isProdMode
+                        ? "Production Auth Required"
+                        : "LAN / Tailscale Ready"}
                   </span>
                   <span className="leading-relaxed">
-                    {isProdMode
-                      ? "Replace <user>:<pass> and <worker-token> with credentials provisioned by the cluster admin."
-                      : "MinIO presigned URLs and AMQP queue settings are pre-filled for your network host."}
+                    {cloudRabbitUrl && workerAuthToken
+                      ? "CloudAMQP TLS broker and worker authentication are pre-configured. Copy and run directly on any Docker host."
+                      : isProdMode
+                        ? "Replace any placeholder credentials with values provisioned by your cluster administrator."
+                        : "MinIO presigned URLs and AMQP queue settings are pre-filled for your network host."}
                   </span>
                 </div>
               </div>
@@ -579,8 +678,8 @@ function WorkerJobContent({ jobId }: { jobId: string }) {
                   </span>
                   <span className="leading-relaxed">
                     {isGpuWorkload
-                      ? "Model training and image processing run strictly on NVIDIA GPUs inside daemon-worker-train."
-                      : "CSV and unstructured text cleaning run strictly on CPU inside the slim daemon-worker container."}
+                      ? `Model training and image processing run strictly on NVIDIA GPUs inside ${gpuImage}.`
+                      : `CSV and unstructured text cleaning run strictly on CPU inside the slim ${cpuImage} container.`}
                   </span>
                 </div>
               </div>

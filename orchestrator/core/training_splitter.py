@@ -1,5 +1,6 @@
 from collections import Counter, defaultdict
 import csv
+import gc
 import io
 import json
 import logging
@@ -434,6 +435,7 @@ class TrainingSplitter:
             else:
                 cls_labels.append(raw_y)
             valid_rows.append(row)
+        del raw_rows
 
         if not valid_rows:
             raise ValueError("Uploaded CSV dataset contains zero valid rows for the selected target column.")
@@ -509,6 +511,7 @@ class TrainingSplitter:
             float(rules["val_split_ratio"]),
             split_count,
         )
+        del valid_rows, cls_labels, reg_targets
 
         def _csv_bytes(rows_subset: List[Dict[str, str]]) -> bytes:
             buf = io.StringIO()
@@ -522,16 +525,21 @@ class TrainingSplitter:
             f"{job_id}/dataset/val_split.csv",
             content_type="text/csv",
         )
+        del val_rows
 
         shard_entries: List[Tuple[str, int]] = []
-        for idx, shard_rows in enumerate(shard_rows_list):
+        for idx in range(len(shard_rows_list)):
+            shard_rows = shard_rows_list[idx]
+            row_count = len(shard_rows)
             shard_url = storage.upload_bytes(
                 _csv_bytes(shard_rows),
                 f"{job_id}/shards/chunk_{idx}.csv",
                 content_type="text/csv",
             )
-            shard_entries.append((shard_url, len(shard_rows)))
+            shard_entries.append((shard_url, row_count))
+            shard_rows_list[idx] = []
 
+        gc.collect()
         return preprocessor, val_url, shard_entries
 
     @staticmethod
@@ -675,6 +683,7 @@ class TrainingSplitter:
             float(rules["val_split_ratio"]),
             split_count,
         )
+        del records, labels
 
         def _jsonl_bytes(recs: List[Dict[str, Any]]) -> bytes:
             return "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs).encode("utf-8")
@@ -684,16 +693,21 @@ class TrainingSplitter:
             f"{job_id}/dataset/val_split.jsonl",
             content_type="application/x-ndjson",
         )
+        del val_records
 
         shard_entries: List[Tuple[str, int]] = []
-        for idx, shard_recs in enumerate(shard_records_list):
+        for idx in range(len(shard_records_list)):
+            shard_recs = shard_records_list[idx]
+            rec_count = len(shard_recs)
             shard_url = storage.upload_bytes(
                 _jsonl_bytes(shard_recs),
                 f"{job_id}/shards/chunk_{idx}.jsonl",
                 content_type="application/x-ndjson",
             )
-            shard_entries.append((shard_url, len(shard_recs)))
+            shard_entries.append((shard_url, rec_count))
+            shard_records_list[idx] = []
 
+        gc.collect()
         return preprocessor, val_url, shard_entries
 
     @staticmethod
@@ -741,6 +755,7 @@ class TrainingSplitter:
             rel_path = "/".join(parts) if len(parts) >= 2 else f"{label}/{parts[0]}"
             labeled_items.append((rel_path, data))
             labels.append(label)
+        del raw_items
 
         classes = sorted(set(labels))
         class_to_idx = {cls: i for i, cls in enumerate(classes)}
@@ -764,6 +779,7 @@ class TrainingSplitter:
             float(rules["val_split_ratio"]),
             split_count,
         )
+        del labeled_items, labels
 
         def _zip_bytes(entries: List[Tuple[str, bytes]]) -> bytes:
             buf = io.BytesIO()
@@ -784,16 +800,24 @@ class TrainingSplitter:
             f"{job_id}/dataset/val_split.zip",
             content_type="application/zip",
         )
+        del val_items
 
         shard_entries: List[Tuple[str, int]] = []
-        for idx, shard_entries_items in enumerate(shard_items_list):
+        for idx in range(len(shard_items_list)):
+            shard_entries_items = shard_items_list[idx]
+            item_count = len(shard_entries_items)
+            zip_payload = _zip_bytes(shard_entries_items)
+            shard_entries_items.clear()
+            shard_items_list[idx] = []
             shard_url = storage.upload_bytes(
-                _zip_bytes(shard_entries_items),
+                zip_payload,
                 f"{job_id}/shards/chunk_{idx}.zip",
                 content_type="application/zip",
             )
-            shard_entries.append((shard_url, len(shard_entries_items)))
+            del zip_payload
+            shard_entries.append((shard_url, item_count))
 
+        gc.collect()
         return preprocessor, val_url, shard_entries
 
     @staticmethod

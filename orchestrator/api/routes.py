@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 import asyncio
 import os
 import io
@@ -34,18 +34,33 @@ from services.storage import (
 )
 from services.redis_client import redis_manager
 from core.config import get_settings
+from core.rate_limit import rate_limit
 from core.splitter import TaskSplitter
 from core.csv_splitter import CSVSplitter
 from core.text_splitter import TextSplitter
 from core.training_splitter import TrainingSplitter, STARTER_MODEL_PY
 from core.ast_sandbox import validate_custom_model_ast, ASTSecurityError
-from core.fedavg import FedAvgCoordinator
-from core.aggregator import StateAggregator
+from core.coordinator_tasks import execute_aggregate_round, execute_stitch_job
+from services.job_helpers import (
+    build_chunk_manifests as _build_chunk_manifests,
+    compute_wall_time_seconds as _compute_wall_time_seconds,
+    publish_tasks_sync as _publish_tasks_sync,
+)
+
+FedAvgCoordinator: Any = None
+StateAggregator: Any = None
+if get_settings().orchestrator_role != "api":
+    from core.fedavg import FedAvgCoordinator as _FedAvgCoordinator
+    from core.aggregator import StateAggregator as _StateAggregator
+
+    FedAvgCoordinator = _FedAvgCoordinator
+    StateAggregator = _StateAggregator
 from core.security import (
     create_job_access_token,
     hash_password,
     require_api_auth,
     require_job_access,
+    require_user_or_admin,
     require_worker_auth,
     verify_password_hash,
 )
@@ -53,21 +68,6 @@ from services.database import db
 
 router = APIRouter(prefix="/api/v1")
 logger = logging.getLogger(__name__)
-
-def _compute_wall_time_seconds(started_at: Optional[str], completed_at: str) -> Optional[float]:
-    """Return elapsed wall-clock seconds between ISO timestamps, or None if unavailable."""
-    if not started_at:
-        return None
-    try:
-        t0 = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
-        t1 = datetime.fromisoformat(completed_at.replace("Z", "+00:00"))
-        if t0.tzinfo is None:
-            t0 = t0.replace(tzinfo=timezone.utc)
-        if t1.tzinfo is None:
-            t1 = t1.replace(tzinfo=timezone.utc)
-        return round(max(0.0, (t1 - t0).total_seconds()), 3)
-    except Exception:
-        return None
 
 
 def _worker_completion_update(
@@ -87,7 +87,7 @@ def _worker_completion_update(
         update_ops["$inc"][f"worker_chunks.{safe_wid}"] = 1
         update_ops["$addToSet"] = {"workers_participated": cleaned_wid}
         if req is not None and req.execution_time_s is not None:
-            update_ops["$inc"][f"worker_times.{safe_wid}"] = round(max(0.0, float(req.execution_time_s)), 3)
+            update_ops["$inc"][f"worker_times.{safe_wid}"] = round(max(0.0, req.execution_time_s), 3)
     if chunk_key is not None:
         update_ops.setdefault("$addToSet", {})["completed_chunk_keys"] = chunk_key
         update_ops["$unset"] = {f"in_flight_chunks.{chunk_key}": ""}
@@ -99,7 +99,7 @@ def _worker_completion_update(
             "completed_at": datetime.now(timezone.utc).isoformat(),
         }
         if req.execution_time_s is not None:
-            detail["execution_time_s"] = round(max(0.0, float(req.execution_time_s)), 3)
+            detail["execution_time_s"] = round(max(0.0, req.execution_time_s), 3)
         if req.device:
             detail["device"] = req.device
         if req.round is not None:
@@ -107,46 +107,11 @@ def _worker_completion_update(
         if req.num_samples is not None:
             detail["num_samples"] = req.num_samples
         if req.train_loss is not None:
-            detail["train_loss"] = round(float(req.train_loss), 6)
+            detail["train_loss"] = round(req.train_loss, 6)
         if req.train_acc is not None:
-            detail["train_acc"] = round(float(req.train_acc), 6)
+            detail["train_acc"] = round(req.train_acc, 6)
         update_ops["$push"] = {"chunk_details": detail}
     return update_ops
-
-
-_EPHEMERAL_MANIFEST_KEYS = (
-    "raw_data_get_url",
-    "preprocessor_get_url",
-    "custom_model_get_url",
-    "global_weights_get_url",
-    "result_put_urls",
-)
-
-
-def _sanitize_manifest_for_db(task: Dict[str, Any]) -> Dict[str, Any]:
-    """Strip short-lived presigned URLs from a task manifest before persisting to MongoDB."""
-    return {k: v for k, v in task.items() if k not in _EPHEMERAL_MANIFEST_KEYS}
-
-
-def _build_chunk_manifests(tasks: List[Dict[str, Any]], default_round: int = 1) -> Dict[str, Dict[str, Any]]:
-    """Index sanitized chunk manifests by '<round>:<chunk_index>' for dead-worker orphan recovery."""
-    manifests: Dict[str, Dict[str, Any]] = {}
-    for task in tasks:
-        chunk_idx = task.get("chunk_index", 0)
-        round_num = int(task.get("round") or default_round)
-        manifests[f"{round_num}:{chunk_idx}"] = _sanitize_manifest_for_db(task)
-    return manifests
-
-
-def _publish_tasks_sync(rmq_client: Any, pool_id: str, tasks: List[Dict[str, Any]]) -> None:
-    """Publish a list of task manifests using batch publish_tasks when available or publish_task fallback."""
-    if not tasks:
-        return
-    if hasattr(rmq_client, "publish_tasks"):
-        rmq_client.publish_tasks(pool_id, tasks)
-    else:
-        for task in tasks:
-            rmq_client.publish_task(pool_id, task)
 
 
 async def evaluate_readiness(
@@ -324,7 +289,7 @@ def _build_execution_report_payload(job: Dict[str, Any]) -> Dict[str, Any]:
 
 def _normalize_job_type(raw_type: str) -> str:
     """Normalize polymorphic job type strings across dashboard, schemas, and workers."""
-    cleaned = str(raw_type).lower().strip()
+    cleaned = raw_type.lower().strip()
     if cleaned in ("model_training", "training", "train", "ml_training", "nn_training", "fedavg", "pytorch"):
         return "model_training"
     if cleaned in ("csv", "csv_cleaning", "tabular", "data_cleaning", "structured"):
@@ -345,6 +310,128 @@ def _resolve_compute_mode(normalized_type: str) -> str:
         return "gpu_only"
     return "cpu_only"
 
+
+def _validate_pool_id(pool_id: str) -> str:
+    """Validate target pool_id and block targeting the internal coordinator queue."""
+    cleaned = (pool_id or "").strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="pool_id cannot be empty.")
+    coordinator_queue = get_settings().coordinator_queue
+    if cleaned == coordinator_queue:
+        raise HTTPException(
+            status_code=400,
+            detail=f"pool_id cannot target internal coordinator queue '{coordinator_queue}'.",
+        )
+    return cleaned
+
+
+def _validate_split_count(split_count: int) -> int:
+    """Enforce bounded partition counts to prevent memory exhaustion on small API tiers."""
+    if split_count < 1 or split_count > 200:
+        raise HTTPException(
+            status_code=400,
+            detail="split_count must be between 1 and 200.",
+        )
+    return split_count
+
+
+async def _validate_raw_data_url(raw_data_url: str, caller: Dict[str, Any]) -> str:
+    """Ensure submit_job raw_data_url uses minio:// and respects tenant ownership unless admin."""
+    cleaned = (raw_data_url or "").strip()
+    if not cleaned.startswith("minio://"):
+        raise HTTPException(
+            status_code=400,
+            detail="raw_data_url must use the minio:// scheme.",
+        )
+    remainder = cleaned[len("minio://") :]
+    if "/" not in remainder:
+        raise HTTPException(
+            status_code=400,
+            detail="raw_data_url must include bucket and object key.",
+        )
+    _, object_key = remainder.split("/", 1)
+    object_key = object_key.lstrip("/")
+    if not object_key:
+        raise HTTPException(
+            status_code=400,
+            detail="raw_data_url object key cannot be empty.",
+        )
+    if caller.get("is_admin"):
+        return cleaned
+
+    caller_id = caller.get("user_id")
+    prefix = object_key.split("/", 1)[0]
+    if caller_id and (prefix == caller_id or object_key.startswith(f"users/{caller_id}/")):
+        return cleaned
+    if prefix.startswith("job-"):
+        ref_job = await db.db.jobs.find_one({"job_id": prefix})
+        if ref_job is not None and caller_id and ref_job.get("created_by") == caller_id:
+            return cleaned
+    raise HTTPException(
+        status_code=403,
+        detail="raw_data_url must reference a dataset owned by the authenticated user.",
+    )
+
+
+def _sanitize_job_for_caller(
+    document: Dict[str, Any],
+    caller: Dict[str, Any],
+    mask_protected_details: bool = False,
+) -> Dict[str, Any]:
+    """Strip password hashes, mask creator_email, and hide sensitive details on locked jobs."""
+    document["_id"] = str(document.get("_id", ""))
+    if "progress" not in document:
+        document["progress"] = 0
+
+    has_pass = bool(document.get("password"))
+    document.pop("password", None)
+    document["requires_password"] = has_pass
+
+    caller_id = caller.get("user_id")
+    is_owner_or_admin = bool(
+        caller.get("is_admin") or (caller_id and document.get("created_by") == caller_id)
+    )
+    if not is_owner_or_admin:
+        document.pop("creator_email", None)
+
+    if mask_protected_details and has_pass and not is_owner_or_admin:
+        for sensitive_key in (
+            "raw_data_url",
+            "final_result_url",
+            "rules",
+            "chunk_manifests",
+            "in_flight_chunks",
+            "chunk_details",
+            "audit_summary",
+            "preprocessor_url",
+            "val_split_url",
+            "custom_model_url",
+            "latest_global_weights_url",
+        ):
+            document.pop(sensitive_key, None)
+
+    return document
+
+async def _cleanup_failed_submission(job_id: str) -> None:
+    """Best-effort rollback of orphaned DB docs and S3 objects when job submission fails."""
+    try:
+        if db.db is not None:
+            if hasattr(db.db.jobs, "delete_one"):
+                await db.db.jobs.delete_one({"job_id": job_id})
+            else:
+                await db.db.jobs.update_one({"job_id": job_id}, {"$set": {"status": "failed"}})
+            if hasattr(db.db.job_events, "delete_many"):
+                await db.db.job_events.delete_many({"job_id": job_id})
+    except Exception as db_err:
+        logger.warning("Failed to clean up job doc %s after submission error: %s", job_id, db_err)
+
+    try:
+        if hasattr(storage, "delete_prefix"):
+            await asyncio.to_thread(storage.delete_prefix, f"{job_id}/")
+    except Exception as s3_err:
+        logger.warning("Failed to clean up S3 artifacts for %s after submission error: %s", job_id, s3_err)
+
+
 # ── Helper to push events into MongoDB ──
 async def _emit_event(job_id: str, source: str, level: str, message: str, worker_id: str = None):
     """Store a real-time event in the job_events collection."""
@@ -361,25 +448,34 @@ async def _emit_event(job_id: str, source: str, level: str, message: str, worker
         event["worker_id"] = worker_id
     await db.db.job_events.insert_one(event)
 
-@router.get("/jobs")
-async def list_jobs():
+@router.get("/jobs", dependencies=[rate_limit("jobs_list", 240, 60, "user_or_ip")])
+async def list_jobs(
+    scope: Optional[str] = Query(None),
+    caller: Dict[str, Any] = Depends(require_user_or_admin),
+):
+    query: Dict[str, Any] = {}
+    if scope == "mine":
+        if not caller.get("user_id"):
+            raise HTTPException(status_code=401, detail="Sign in required to view personal jobs.")
+        query["created_by"] = caller["user_id"]
+
     jobs = []
-    cursor = db.db.jobs.find({}, {"preview_samples": 0, "audit_summary.preview_samples": 0}).sort("_id", -1)
+    cursor = db.db.jobs.find(
+        query,
+        {
+            "preview_samples": 0,
+            "audit_summary.preview_samples": 0,
+            "chunk_manifests": 0,
+            "chunk_details": 0,
+        },
+    ).sort("_id", -1)
     async for document in cursor:
-        document["_id"] = str(document["_id"])
-        if "progress" not in document:
-            document["progress"] = 0
-            
-        # Secure the password
-        has_pass = bool(document.get("password"))
-        if "password" in document:
-            del document["password"]
-        document["requires_password"] = has_pass
-            
-        jobs.append(document)
+        document.pop("chunk_manifests", None)
+        document.pop("chunk_details", None)
+        jobs.append(_sanitize_job_for_caller(document, caller, mask_protected_details=True))
     return {"jobs": jobs}
 
-@router.post("/jobs/{job_id}/verify_password")
+@router.post("/jobs/{job_id}/verify_password", dependencies=[rate_limit("jobs_verify_password", 12, 60, "ip")])
 async def verify_password(job_id: str, req: VerifyPasswordRequest):
     job = await db.db.jobs.find_one({"job_id": job_id})
     if not job:
@@ -394,24 +490,25 @@ async def verify_password(job_id: str, req: VerifyPasswordRequest):
     token, ttl = create_job_access_token(job_id)
     return {"success": True, "access_token": token, "expires_in": ttl}
 
-@router.get("/jobs/{job_id}")
-async def get_job(job_id: str):
+@router.get("/jobs/{job_id}", dependencies=[rate_limit("jobs_detail", 240, 60, "user_or_ip")])
+async def get_job(
+    job_id: str,
+    request: Request,
+    caller: Dict[str, Any] = Depends(require_user_or_admin),
+):
     job = await db.db.jobs.find_one({"job_id": job_id})
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    job["_id"] = str(job["_id"])
-    if "progress" not in job:
-        job["progress"] = 0
-    if "password" in job:
-        job["requires_password"] = True
-        del job["password"]
-    else:
-        job["requires_password"] = False
-    return job
+    require_job_access(job, request)
+    return _sanitize_job_for_caller(job, caller, mask_protected_details=False)
 
 
-@router.get("/jobs/{job_id}/preview")
-async def get_job_preview(job_id: str, request: Request):
+@router.get("/jobs/{job_id}/preview", dependencies=[rate_limit("jobs_preview", 60, 60, "user_or_ip")])
+async def get_job_preview(
+    job_id: str,
+    request: Request,
+    caller: Dict[str, Any] = Depends(require_user_or_admin),
+):
     """Return bounded dirty-vs-clean preview samples and drop reasons for a job."""
     job = await db.db.jobs.find_one({"job_id": job_id})
     if not job:
@@ -426,22 +523,36 @@ async def get_job_preview(job_id: str, request: Request):
         "drop_reasons": audit_summary.get("drop_reasons", {}),
     }
 
-@router.post("/jobs/submit", response_model=JobSubmitResponse, status_code=202)
-async def submit_job(job_request: JobSubmitRequest):
+@router.post("/jobs/submit", response_model=JobSubmitResponse, status_code=202, dependencies=[rate_limit("jobs_submit", 20, 60, "user_or_ip")])
+async def submit_job(
+    job_request: JobSubmitRequest,
+    caller: Dict[str, Any] = Depends(require_user_or_admin),
+):
     normalized_type = _normalize_job_type(job_request.job_type)
+    pool_id = _validate_pool_id(job_request.pool_id)
+    split_count = _validate_split_count(job_request.split_count if job_request.split_count is not None else 10)
+    raw_data_url = await _validate_raw_data_url(job_request.raw_data_url, caller)
     resolved_compute_mode = _resolve_compute_mode(normalized_type)
-    job_id = f"job-{uuid.uuid4().hex[:10]}"
-    split_count = job_request.split_count or 10
     persisted_rules = job_request.rules if job_request.rules is not None else (job_request.parameters or {})
     cleaned_password = (job_request.password or "").strip()
 
-    job_doc = {
+    if normalized_type == "model_training":
+        t_mode = str(persisted_rules.get("training_mode") or "preset").strip().lower()
+        if t_mode == "custom" and (pool_id.lower() == "public_pool" or not cleaned_password):
+            raise HTTPException(
+                status_code=403,
+                detail="Custom model.py jobs require a private pool (not public_pool) and an access password.",
+            )
+
+    job_id = f"job-{uuid.uuid4().hex[:10]}"
+
+    job_doc: Dict[str, Any] = {
         "job_id": job_id,
         "job_name": job_request.job_name,
         "job_type": normalized_type,
         "status": "partitioning",
-        "pool_id": job_request.pool_id,
-        "raw_data_url": job_request.raw_data_url,
+        "pool_id": pool_id,
+        "raw_data_url": raw_data_url,
         "compute_mode": resolved_compute_mode,
         "progress": 0,
         "total_chunks": split_count,
@@ -457,34 +568,44 @@ async def submit_job(job_request: JobSubmitRequest):
         "rules": persisted_rules,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
+    current_user = caller.get("user")
+    if current_user:
+        job_doc["created_by"] = current_user["user_id"]
+        job_doc["creator_name"] = f"{current_user.get('first_name', '')} {current_user.get('last_name', '')}".strip()
+        job_doc["creator_email"] = current_user.get("email")
     if cleaned_password:
         job_doc["password"] = hash_password(cleaned_password)
     await db.db.jobs.insert_one(job_doc)
-    
-    tasks = await asyncio.to_thread(
-        TaskSplitter.partition_job,
-        job_id=job_id,
-        raw_data_url=job_request.raw_data_url,
-        job_type=normalized_type,
-        parameters=job_request.parameters,
-        split_count=split_count,
-        compute_mode=resolved_compute_mode,
-    )
-    chunk_manifests = _build_chunk_manifests(tasks, default_round=1)
 
-    await asyncio.to_thread(_publish_tasks_sync, rabbitmq_client, job_request.pool_id, tasks)
-    
-    await db.db.jobs.update_one(
-        {"job_id": job_id},
-        {
-            "$set": {
-                "status": "processing",
-                "total_chunks": len(tasks),
-                "completed_chunks": 0,
-                "chunk_manifests": chunk_manifests,
-            }
-        },
-    )
+    try:
+        tasks = await asyncio.to_thread(
+            TaskSplitter.partition_job,
+            job_id=job_id,
+            raw_data_url=raw_data_url,
+            job_type=normalized_type,
+            parameters=job_request.parameters,
+            split_count=split_count,
+            compute_mode=resolved_compute_mode,
+        )
+        chunk_manifests = _build_chunk_manifests(tasks, default_round=1)
+
+        await asyncio.to_thread(_publish_tasks_sync, rabbitmq_client, pool_id, tasks)
+
+        await db.db.jobs.update_one(
+            {"job_id": job_id},
+            {
+                "$set": {
+                    "status": "processing",
+                    "total_chunks": len(tasks),
+                    "completed_chunks": 0,
+                    "chunk_manifests": chunk_manifests,
+                }
+            },
+        )
+    except Exception:
+        await _cleanup_failed_submission(job_id)
+        raise
+
     resp: Dict[str, Any] = {"job_id": job_id, "status": "processing"}
     if cleaned_password:
         token, ttl = create_job_access_token(job_id)
@@ -492,7 +613,7 @@ async def submit_job(job_request: JobSubmitRequest):
         resp["expires_in"] = ttl
     return resp
 
-@router.get("/training/starter_model.py")
+@router.get("/training/starter_model.py", dependencies=[rate_limit("training_starter", 30, 60, "user_or_ip")])
 async def download_starter_model():
     """Serve the 2-function custom PyTorch starter template (build_model, train_shard)."""
     return StreamingResponse(
@@ -502,7 +623,7 @@ async def download_starter_model():
     )
 
 
-@router.post("/jobs/upload_and_submit", status_code=202)
+@router.post("/jobs/upload_and_submit", status_code=202, dependencies=[rate_limit("jobs_upload", 15, 60, "user_or_ip")])
 async def upload_and_submit(
     job_name: str = Form(...),
     job_type: str = Form(...),
@@ -514,9 +635,13 @@ async def upload_and_submit(
     rules_json: Optional[str] = Form(None),
     file: UploadFile = File(...),
     model_file: Optional[UploadFile] = File(None),
+    caller: Dict[str, Any] = Depends(require_user_or_admin),
 ):
-    # 1. Resolve partition count (accepts either split_count from UI or max_workers)
-    partitions = split_count if split_count is not None else (max_workers if max_workers is not None else 10)
+    # 1. Resolve and validate pool_id & partition count
+    pool_id = _validate_pool_id(pool_id)
+    partitions = _validate_split_count(
+        split_count if split_count is not None else (max_workers if max_workers is not None else 10)
+    )
     normalized_type = _normalize_job_type(job_type)
     fname_lower = (file.filename or "").lower()
     safe_filename = os.path.basename(file.filename or "upload.dat") or "upload.dat"
@@ -553,10 +678,10 @@ async def upload_and_submit(
             cleaning_rules.get("training_mode") or ("custom" if has_model_file else "preset")
         ).strip().lower()
         if training_mode == "custom" or has_model_file:
-            if pool_id.strip().lower() == "public_pool" and not cleaned_password:
+            if pool_id.lower() == "public_pool" or not cleaned_password:
                 raise HTTPException(
                     status_code=403,
-                    detail="Custom model.py jobs require a private pool or access password and cannot run on anonymous public_pool.",
+                    detail="Custom model.py jobs require a private pool (not public_pool) and an access password.",
                 )
         if training_mode == "custom":
             if not has_model_file:
@@ -564,7 +689,12 @@ async def upload_and_submit(
                     status_code=400,
                     detail="Custom training mode requires uploading a model.py file.",
                 )
-            custom_model_bytes = await model_file.read()
+            custom_model_bytes = await model_file.read(1024 * 1024 + 1)
+            if len(custom_model_bytes) > 1024 * 1024:
+                raise HTTPException(
+                    status_code=413,
+                    detail="Uploaded model.py exceeds 1 MB maximum size.",
+                )
             if not custom_model_bytes:
                 raise HTTPException(
                     status_code=400,
@@ -579,116 +709,167 @@ async def upload_and_submit(
     # 2. Generate unique Job ID
     job_id = f"job-{uuid.uuid4().hex[:10]}"
 
-    # 3. Stream raw upload to per-request temp directory (1 MB chunks, enforcing MAX_UPLOAD_SIZE_BYTES)
+    # 3. Stream raw upload to per-request temp directory (1 MB chunks, enforcing effective_max_upload_size_bytes)
     temp_dir = tempfile.mkdtemp(prefix=f"daemon_upload_{job_id}_")
     temp_input_path = os.path.join(temp_dir, f"{job_id}_{safe_filename}")
     object_name = f"{job_id}/{safe_filename}"
 
     try:
-        max_upload_bytes = get_settings().max_upload_size_bytes
-        total_bytes = 0
-        chunk_size = 1024 * 1024
-        with open(temp_input_path, "wb") as tf:
-            while True:
-                chunk = await file.read(chunk_size)
-                if not chunk:
-                    break
-                total_bytes += len(chunk)
-                if total_bytes > max_upload_bytes:
-                    raise HTTPException(
-                        status_code=413,
-                        detail="Uploaded file exceeds maximum allowed size",
-                    )
-                tf.write(chunk)
+        try:
+            max_upload_bytes = get_settings().effective_max_upload_size_bytes
+            total_bytes = 0
+            chunk_size = 1024 * 1024
+            with open(temp_input_path, "wb") as tf:
+                while True:
+                    chunk = await file.read(chunk_size)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > max_upload_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="Uploaded file exceeds maximum allowed size",
+                        )
+                    tf.write(chunk)
 
-        raw_data_url = await asyncio.to_thread(
-            upload_from_path_or_bytes,
-            storage,
-            temp_input_path,
-            object_name,
-            file.content_type or "application/octet-stream",
-        )
-        custom_model_url: Optional[str] = None
-        if custom_model_bytes is not None:
-            custom_model_url = await asyncio.to_thread(
-                storage.upload_bytes,
-                custom_model_bytes,
-                f"{job_id}/code/model.py",
-                content_type="text/x-python",
+            raw_data_url = await asyncio.to_thread(
+                upload_from_path_or_bytes,
+                storage,
+                temp_input_path,
+                object_name,
+                file.content_type or "application/octet-stream",
             )
+            custom_model_url: Optional[str] = None
+            if custom_model_bytes is not None:
+                custom_model_url = await asyncio.to_thread(
+                    storage.upload_bytes,
+                    custom_model_bytes,
+                    f"{job_id}/code/model.py",
+                    content_type="text/x-python",
+                )
 
-        # 4. Save Initial Job State to MongoDB
-        job_doc: Dict[str, Any] = {
-            "job_id": job_id,
-            "job_name": job_name,
-            "job_type": normalized_type,
-            "status": "partitioning",
-            "pool_id": pool_id,
-            "raw_data_url": raw_data_url,
-            "compute_mode": compute_mode,
-            "progress": 0,
-            "total_chunks": partitions,
-            "completed_chunks": 0,
-            "failed_chunks": 0,
-            "workers_participated": [],
-            "worker_chunks": {},
-            "worker_times": {},
-            "chunk_details": [],
-            "chunk_manifests": {},
-            "in_flight_chunks": {},
-            "completed_chunk_keys": [],
-            "rules": cleaning_rules,
-            "created_at": datetime.now(timezone.utc).isoformat()
-        }
-        if cleaned_password:
-            job_doc["password"] = hash_password(cleaned_password)
+            # 4. Save Initial Job State to MongoDB
+            job_doc: Dict[str, Any] = {
+                "job_id": job_id,
+                "job_name": job_name,
+                "job_type": normalized_type,
+                "status": "partitioning",
+                "pool_id": pool_id,
+                "raw_data_url": raw_data_url,
+                "compute_mode": compute_mode,
+                "progress": 0,
+                "total_chunks": partitions,
+                "completed_chunks": 0,
+                "failed_chunks": 0,
+                "workers_participated": [],
+                "worker_chunks": {},
+                "worker_times": {},
+                "chunk_details": [],
+                "chunk_manifests": {},
+                "in_flight_chunks": {},
+                "completed_chunk_keys": [],
+                "rules": cleaning_rules,
+                "created_at": datetime.now(timezone.utc).isoformat()
+            }
+            current_user = caller.get("user")
+            if current_user:
+                job_doc["created_by"] = current_user["user_id"]
+                job_doc["creator_name"] = f"{current_user.get('first_name', '')} {current_user.get('last_name', '')}".strip()
+                job_doc["creator_email"] = current_user.get("email")
+            if cleaned_password:
+                job_doc["password"] = hash_password(cleaned_password)
 
-        await db.db.jobs.insert_one(job_doc)
+            await db.db.jobs.insert_one(job_doc)
 
-        compute_label = {"gpu_only": "GPU Only", "cpu_only": "CPU Only"}.get(compute_mode, "CPU Only")
-        await _emit_event(job_id, "ORCHESTRATOR", "SYSTEM", f"Job '{job_name}' created [{compute_label}]. Slicing dataset into {partitions} partitions...")
+            compute_label = {"gpu_only": "GPU Only", "cpu_only": "CPU Only"}.get(compute_mode, "CPU Only")
+            await _emit_event(job_id, "ORCHESTRATOR", "SYSTEM", f"Job '{job_name}' created [{compute_label}]. Slicing dataset into {partitions} partitions...")
 
-        # 5. Partition the Job into Micro-Tasks
-        total_chunks_for_job = partitions
-        if normalized_type == "csv_cleaning":
-            tasks = await asyncio.to_thread(
-                CSVSplitter.partition_csv,
-                job_id=job_id,
-                csv_file_path=temp_input_path,
-                split_count=partitions,
-                rules=cleaning_rules or None,
-            )
-            total_chunks_for_job = len(tasks)
-        elif normalized_type == "text_cleaning":
-            tasks = await asyncio.to_thread(
-                TextSplitter.partition_text,
-                job_id=job_id,
-                file_path=temp_input_path,
-                split_count=partitions,
-                rules=cleaning_rules or None,
-                compute_mode=compute_mode,
-            )
-            total_chunks_for_job = len(tasks)
-        elif normalized_type == "model_training":
-            try:
-                split_result = await asyncio.to_thread(
-                    TrainingSplitter.partition_training_data,
+            # 5. Partition the Job into Micro-Tasks
+            total_chunks_for_job = partitions
+            if normalized_type == "csv_cleaning":
+                tasks = await asyncio.to_thread(
+                    CSVSplitter.partition_csv,
+                    job_id=job_id,
+                    csv_file_path=temp_input_path,
+                    split_count=partitions,
+                    rules=cleaning_rules or None,
+                )
+                total_chunks_for_job = len(tasks)
+            elif normalized_type == "text_cleaning":
+                tasks = await asyncio.to_thread(
+                    TextSplitter.partition_text,
                     job_id=job_id,
                     file_path=temp_input_path,
                     split_count=partitions,
                     rules=cleaning_rules or None,
                     compute_mode=compute_mode,
-                    custom_model_url=custom_model_url,
                 )
-            except ValueError as exc:
+                total_chunks_for_job = len(tasks)
+            elif normalized_type == "model_training":
+                try:
+                    split_result = await asyncio.to_thread(
+                        TrainingSplitter.partition_training_data,
+                        job_id=job_id,
+                        file_path=temp_input_path,
+                        split_count=partitions,
+                        rules=cleaning_rules or None,
+                        compute_mode=compute_mode,
+                        custom_model_url=custom_model_url,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+                tasks = split_result["tasks"]
+                total_chunks_for_job = int(split_result["total_chunks"])
+                chunk_manifests = _build_chunk_manifests(tasks, default_round=1)
                 await db.db.jobs.update_one(
                     {"job_id": job_id},
-                    {"$set": {"status": "failed"}},
+                    {
+                        "$set": {
+                            "status": "processing",
+                            "total_chunks": total_chunks_for_job,
+                            "completed_chunks": 0,
+                            "total_rounds": int(split_result["total_rounds"]),
+                            "current_round": 1,
+                            "shards_per_round": int(split_result["shards_per_round"]),
+                            "round_completed_chunks": 0,
+                            "round_failed_chunks": 0,
+                            "round_aggregating": None,
+                            "training_mode": split_result["training_mode"],
+                            "preset": split_result["preset"],
+                            "preprocessor_url": split_result["preprocessor_url"],
+                            "val_split_url": split_result["val_split_url"],
+                            "custom_model_url": custom_model_url,
+                            "latest_global_weights_url": None,
+                            "shard_manifest_template": split_result["shard_manifest_template"],
+                            "chunk_manifests": chunk_manifests,
+                            "round_history": [],
+                            "stitched": False,
+                            "rules": cleaning_rules,
+                        }
+                    },
                 )
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            else:
+                tasks = await asyncio.to_thread(
+                    TaskSplitter.partition_job,
+                    job_id=job_id,
+                    raw_data_url=raw_data_url,
+                    job_type=normalized_type,
+                    parameters={"max_workers": partitions},
+                    split_count=partitions,
+                    compute_mode=compute_mode,
+                )
+                total_chunks_for_job = len(tasks)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
-            tasks = split_result["tasks"]
-            total_chunks_for_job = int(split_result["total_chunks"])
+        await _emit_event(job_id, "ORCHESTRATOR", "INFO", f"Partitioned into {len(tasks)} chunks. Publishing manifests to queue '{pool_id}'...")
+
+        # 6. Push Tasks to RabbitMQ
+        await asyncio.to_thread(_publish_tasks_sync, rabbitmq_client, pool_id, tasks)
+
+        # 7. Update Status in DB
+        if normalized_type != "model_training":
             chunk_manifests = _build_chunk_manifests(tasks, default_round=1)
             await db.db.jobs.update_one(
                 {"job_id": job_id},
@@ -697,60 +878,14 @@ async def upload_and_submit(
                         "status": "processing",
                         "total_chunks": total_chunks_for_job,
                         "completed_chunks": 0,
-                        "total_rounds": int(split_result["total_rounds"]),
-                        "current_round": 1,
-                        "shards_per_round": int(split_result["shards_per_round"]),
-                        "round_completed_chunks": 0,
-                        "round_failed_chunks": 0,
-                        "round_aggregating": None,
-                        "training_mode": split_result["training_mode"],
-                        "preset": split_result["preset"],
-                        "preprocessor_url": split_result["preprocessor_url"],
-                        "val_split_url": split_result["val_split_url"],
-                        "custom_model_url": custom_model_url,
-                        "latest_global_weights_url": None,
-                        "shard_manifest_template": split_result["shard_manifest_template"],
                         "chunk_manifests": chunk_manifests,
-                        "round_history": [],
-                        "stitched": False,
                         "rules": cleaning_rules,
                     }
                 },
             )
-        else:
-            tasks = await asyncio.to_thread(
-                TaskSplitter.partition_job,
-                job_id=job_id,
-                raw_data_url=raw_data_url,
-                job_type=normalized_type,
-                parameters={"max_workers": partitions},
-                split_count=partitions,
-                compute_mode=compute_mode,
-            )
-            total_chunks_for_job = len(tasks)
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-    
-    await _emit_event(job_id, "ORCHESTRATOR", "INFO", f"Partitioned into {len(tasks)} chunks. Publishing manifests to queue '{pool_id}'...")
-    
-    # 6. Push Tasks to RabbitMQ
-    await asyncio.to_thread(_publish_tasks_sync, rabbitmq_client, pool_id, tasks)
-    
-    # 7. Update Status in DB
-    if normalized_type != "model_training":
-        chunk_manifests = _build_chunk_manifests(tasks, default_round=1)
-        await db.db.jobs.update_one(
-            {"job_id": job_id},
-            {
-                "$set": {
-                    "status": "processing",
-                    "total_chunks": total_chunks_for_job,
-                    "completed_chunks": 0,
-                    "chunk_manifests": chunk_manifests,
-                    "rules": cleaning_rules,
-                }
-            },
-        )
+    except Exception:
+        await _cleanup_failed_submission(job_id)
+        raise
     
     await _emit_event(job_id, "ORCHESTRATOR", "SUCCESS", f"All {len(tasks)} chunks queued. Distributed execution is now PROCESSING.")
     
@@ -766,21 +901,40 @@ async def upload_and_submit(
         resp["expires_in"] = ttl
     return resp
 
-@router.put("/jobs/{job_id}/halt", dependencies=[Depends(require_api_auth)])
-async def halt_job(job_id: str):
+def _enforce_job_owner(job: Dict[str, Any], caller: Dict[str, Any]) -> None:
+    """Ensure only the job creator or an operator API-token caller can mutate/delete a job."""
+    if caller.get("is_admin"):
+        return
+    owner_id = job.get("created_by")
+    caller_id = caller.get("user_id")
+    if owner_id and caller_id and owner_id == caller_id:
+        return
+    raise HTTPException(status_code=403, detail="You do not have permission to modify another user's job.")
+
+
+@router.put("/jobs/{job_id}/halt", dependencies=[rate_limit("jobs_halt", 30, 60, "user_or_ip")])
+async def halt_job(
+    job_id: str,
+    caller: Dict[str, Any] = Depends(require_user_or_admin),
+):
     job = await db.db.jobs.find_one({"job_id": job_id})
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    _enforce_job_owner(job, caller)
         
     await db.db.jobs.update_one({"job_id": job_id}, {"$set": {"status": "halted"}})
     await _emit_event(job_id, "ORCHESTRATOR", "WARNING", "Job HALTED by orchestrator. Workers will discard remaining chunks.")
     return {"status": "halted"}
 
-@router.delete("/jobs/{job_id}", dependencies=[Depends(require_api_auth)])
-async def delete_job(job_id: str):
+@router.delete("/jobs/{job_id}", dependencies=[rate_limit("jobs_delete", 30, 60, "user_or_ip")])
+async def delete_job(
+    job_id: str,
+    caller: Dict[str, Any] = Depends(require_user_or_admin),
+):
     job = await db.db.jobs.find_one({"job_id": job_id})
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    _enforce_job_owner(job, caller)
         
     await db.db.jobs.delete_one({"job_id": job_id})
     await db.db.job_events.delete_many({"job_id": job_id})
@@ -797,7 +951,7 @@ async def _handle_training_task_complete(
     shards_per_round = int(job.get("shards_per_round") or job.get("total_chunks") or req.total_chunks or 1)
     total = int(job.get("total_chunks") or (total_rounds * shards_per_round) or 1)
 
-    if req.round is not None and int(req.round) != current_round:
+    if req.round is not None and req.round != current_round:
         logger.warning(
             "Ignoring stale task_complete for job %s (req.round=%s, current_round=%s)",
             job_id,
@@ -807,7 +961,7 @@ async def _handle_training_task_complete(
         return {"status": "ignored_stale_round", "current_round": current_round}
 
     chunk_key: Optional[str] = (
-        f"{int(req.round or current_round)}:{req.chunk_index}"
+        f"{req.round or current_round}:{req.chunk_index}"
         if req.chunk_index is not None
         else None
     )
@@ -881,7 +1035,7 @@ async def _handle_training_task_complete(
     completed = int(result.get("completed_chunks", 0))
     round_completed = int(result.get("round_completed_chunks", 0))
     round_failed = int(result.get("round_failed_chunks", 0))
-    raw_progress = int(round((completed / max(1, total)) * 100))
+    raw_progress = round((completed / max(1, total)) * 100)
     new_progress = min(99, raw_progress) if current_round < total_rounds else min(100, raw_progress)
 
     await db.db.jobs.update_one(
@@ -924,112 +1078,47 @@ async def _handle_training_task_complete(
                     f"Round {current_round} failed: all {shards_per_round} shards failed.",
                 )
             else:
-                try:
-                    agg_out = await asyncio.to_thread(FedAvgCoordinator.aggregate_round, claimed, current_round)
-                except Exception as exc:
-                    await db.db.jobs.update_one(
-                        {"job_id": job_id},
-                        {"$set": {"round_aggregating": None}},
-                    )
-                    raise HTTPException(
-                        status_code=500,
-                        detail=f"FedAvg aggregation failed for round {current_round}: {exc}",
-                    ) from exc
-
-                round_entry = agg_out["round_entry"]
-                global_weights_url = agg_out["global_weights_url"]
-
-                if current_round < total_rounds:
-                    next_round = current_round + 1
-                    template = list(claimed.get("shard_manifest_template") or [])
-                    target_pool = claimed.get("pool_id") or job.get("pool_id") or "public_pool"
-                    next_tasks: List[Dict[str, Any]] = []
-                    for item in template:
-                        next_task = attach_presigned_urls(
-                            {
-                                "job_id": job_id,
-                                "task_id": f"{job_id}-r{next_round}-task-{uuid.uuid4().hex[:6]}",
-                                "job_type": "model_training",
-                                "raw_data_url": item["raw_data_url"],
-                                "chunk_index": item["chunk_index"],
-                                "total_chunks": total,
-                                "shards_per_round": shards_per_round,
-                                "round": next_round,
-                                "total_rounds": total_rounds,
-                                "compute_mode": claimed.get("compute_mode") or "gpu_only",
-                                "retry_count": 0,
-                                "rules": claimed.get("rules") or {},
-                                "training_mode": claimed.get("training_mode") or "preset",
-                                "preset": claimed.get("preset"),
-                                "preprocessor_url": claimed.get("preprocessor_url"),
-                                "custom_model_url": claimed.get("custom_model_url"),
-                                "global_weights_url": global_weights_url,
-                                "sample_count": item.get("sample_count"),
-                            },
-                            storage,
-                        )
-                        next_tasks.append(next_task)
-
-                    merged_manifests = dict(claimed.get("chunk_manifests") or {})
-                    merged_manifests.update(_build_chunk_manifests(next_tasks, default_round=next_round))
-
-                    await db.db.jobs.update_one(
-                        {"job_id": job_id, "current_round": current_round},
-                        {
-                            "$push": {"round_history": round_entry},
-                            "$set": {
-                                "latest_global_weights_url": global_weights_url,
-                                "current_round": next_round,
-                                "round_completed_chunks": 0,
-                                "round_failed_chunks": 0,
-                                "round_aggregating": None,
-                                "chunk_manifests": merged_manifests,
-                            },
-                        },
-                    )
-                    loss_val = (
-                        round_entry["val_loss"]
-                        if round_entry.get("val_loss") is not None
-                        else round_entry.get("train_loss")
-                    )
-                    acc_val = (
-                        round_entry["val_accuracy"]
-                        if round_entry.get("val_accuracy") is not None
-                        else round_entry.get("train_accuracy")
-                    )
+                if get_settings().effective_coordinator_async:
                     await _emit_event(
                         job_id,
                         "ORCHESTRATOR",
                         "INFO",
-                        f"Round {current_round}/{total_rounds} FedAvg complete (loss={loss_val}, acc={acc_val}). Dispatching Round {next_round}...",
+                        f"Round {current_round}/{total_rounds} shards finished. Queued FedAvg aggregation...",
                     )
-                    await asyncio.to_thread(_publish_tasks_sync, rabbitmq_client, target_pool, next_tasks)
+                    try:
+                        await asyncio.to_thread(
+                            rabbitmq_client.publish_coordinator_task,
+                            {"action": "aggregate_round", "job_id": job_id, "round": current_round},
+                        )
+                    except Exception as exc:
+                        await db.db.jobs.update_one(
+                            {"job_id": job_id},
+                            {"$set": {"round_aggregating": None}},
+                        )
+                        raise HTTPException(
+                            status_code=503,
+                            detail=f"Failed to enqueue FedAvg aggregation for round {current_round}: {exc}",
+                        ) from exc
+                    if current_round >= total_rounds:
+                        new_progress = 100
                 else:
-                    completed_at_iso = datetime.now(timezone.utc).isoformat()
-                    wall_time_s = _compute_wall_time_seconds(
-                        claimed.get("created_at") or job.get("created_at"),
-                        completed_at_iso,
-                    )
-                    workers_used = claimed.get("workers_participated") or []
-                    final_set: Dict[str, Any] = {
-                        "latest_global_weights_url": global_weights_url,
-                        "progress": 100,
-                        "status": "completed",
-                        "completed_at": completed_at_iso,
-                        "total_systems_used": len(workers_used),
-                        "round_aggregating": None,
-                    }
-                    if wall_time_s is not None:
-                        final_set["wall_time_seconds"] = wall_time_s
-                    await db.db.jobs.update_one(
-                        {"job_id": job_id},
-                        {
-                            "$push": {"round_history": round_entry},
-                            "$set": final_set,
-                        },
-                    )
-                    new_progress = 100
-                    await StateAggregator.stitch_results(job_id)
+                    try:
+                        agg_result = await execute_aggregate_round(
+                            job_id,
+                            current_round,
+                            fedavg_cls=FedAvgCoordinator,
+                            aggregator_cls=StateAggregator,
+                            db_obj=db,
+                            rmq_obj=rabbitmq_client,
+                            storage_obj=storage,
+                        )
+                        if agg_result.get("status") == "completed":
+                            new_progress = 100
+                    except Exception as exc:
+                        raise HTTPException(
+                            status_code=500,
+                            detail=f"FedAvg aggregation failed for round {current_round}: {exc}",
+                        ) from exc
 
     if req.status == "failed":
         return {
@@ -1045,15 +1134,15 @@ async def _handle_training_task_complete(
     }
 
 
-@router.post("/jobs/{job_id}/task_claim", dependencies=[Depends(require_worker_auth)])
+@router.post("/jobs/{job_id}/task_claim", dependencies=[Depends(require_worker_auth), rate_limit("jobs_task_claim", 600, 60, "worker_or_ip")])
 async def task_claim(job_id: str, req: TaskClaimRequest):
     """Atomically record an in-flight chunk lease on a processing job for orphan recovery."""
-    chunk_key = f"{int(req.round or 1)}:{req.chunk_index}"
+    chunk_key = f"{req.round or 1}:{req.chunk_index}"
     claim_entry = {
         "worker_id": req.worker_id,
         "task_id": req.task_id,
         "chunk_index": req.chunk_index,
-        "round": int(req.round or 1),
+        "round": req.round or 1,
         "claimed_at": datetime.now(timezone.utc).isoformat(),
     }
     updated = await db.db.jobs.find_one_and_update(
@@ -1070,7 +1159,7 @@ async def task_claim(job_id: str, req: TaskClaimRequest):
     return {"status": "claimed", "chunk_key": chunk_key}
 
 
-@router.post("/jobs/{job_id}/task_complete", dependencies=[Depends(require_worker_auth)])
+@router.post("/jobs/{job_id}/task_complete", dependencies=[Depends(require_worker_auth), rate_limit("jobs_task_complete", 600, 60, "worker_or_ip")])
 async def task_complete(job_id: str, req: TaskCompleteRequest):
     """
     Called by workers upon finishing (or failing) a task.
@@ -1085,7 +1174,7 @@ async def task_complete(job_id: str, req: TaskCompleteRequest):
 
     total = job.get("total_chunks") or req.total_chunks or 1
     chunk_key: Optional[str] = (
-        f"{int(req.round or 1)}:{req.chunk_index}"
+        f"{req.round or 1}:{req.chunk_index}"
         if req.chunk_index is not None
         else None
     )
@@ -1120,20 +1209,36 @@ async def task_complete(job_id: str, req: TaskCompleteRequest):
         )
 
         if completed_count + failed_count >= total:
-            status = "completed" if completed_count > 0 else "failed"
             completed_at_iso = datetime.now(timezone.utc).isoformat()
             wall_time_s = _compute_wall_time_seconds(result.get("created_at") or job.get("created_at"), completed_at_iso)
             workers_used = result.get("workers_participated") or []
-            finish_set: Dict[str, Any] = {
-                "status": status,
-                "completed_at": completed_at_iso,
-                "total_systems_used": len(workers_used),
-            }
-            if wall_time_s is not None:
-                finish_set["wall_time_seconds"] = wall_time_s
-            await db.db.jobs.update_one({"job_id": job_id}, {"$set": finish_set})
-            if completed_count > 0:
-                await StateAggregator.stitch_results(job_id)
+            if completed_count == 0:
+                finish_set: Dict[str, Any] = {
+                    "status": "failed",
+                    "completed_at": completed_at_iso,
+                    "total_systems_used": len(workers_used),
+                }
+                if wall_time_s is not None:
+                    finish_set["wall_time_seconds"] = wall_time_s
+                await db.db.jobs.update_one({"job_id": job_id}, {"$set": finish_set})
+            else:
+                finish_set = {
+                    "status": "stitching",
+                    "progress": 100,
+                    "stitched": False,
+                    "completed_at": completed_at_iso,
+                    "total_systems_used": len(workers_used),
+                }
+                if wall_time_s is not None:
+                    finish_set["wall_time_seconds"] = wall_time_s
+                await db.db.jobs.update_one({"job_id": job_id}, {"$set": finish_set})
+                if get_settings().effective_coordinator_async:
+                    await asyncio.to_thread(
+                        rabbitmq_client.publish_coordinator_task,
+                        {"action": "stitch_job", "job_id": job_id},
+                    )
+                else:
+                    await execute_stitch_job(job_id, aggregator_cls=StateAggregator)
 
         return {"status": "recorded_failure", "failed_chunks": failed_count}
 
@@ -1160,14 +1265,21 @@ async def task_complete(job_id: str, req: TaskCompleteRequest):
         wall_time_s = _compute_wall_time_seconds(result.get("created_at") or job.get("created_at"), completed_at_iso)
         workers_used = result.get("workers_participated") or []
         update_data["progress"] = 100
-        update_data["status"] = "completed"
+        update_data["status"] = "stitching"
+        update_data["stitched"] = False
         update_data["completed_at"] = completed_at_iso
         update_data["total_systems_used"] = len(workers_used)
         if wall_time_s is not None:
             update_data["wall_time_seconds"] = wall_time_s
         await db.db.jobs.update_one({"job_id": job_id}, {"$set": update_data})
-        # Trigger background state stitcher
-        await StateAggregator.stitch_results(job_id)
+        # Trigger state stitcher asynchronously on coordinator or inline in combined mode
+        if get_settings().effective_coordinator_async:
+            await asyncio.to_thread(
+                rabbitmq_client.publish_coordinator_task,
+                {"action": "stitch_job", "job_id": job_id},
+            )
+        else:
+            await execute_stitch_job(job_id, aggregator_cls=StateAggregator)
     else:
         await db.db.jobs.update_one({"job_id": job_id}, {"$set": update_data})
 
@@ -1185,15 +1297,25 @@ class EventLogRequest(BaseModel):
     message: str
     worker_id: Optional[str] = None
 
-@router.post("/jobs/{job_id}/events", dependencies=[Depends(require_worker_auth)])
+@router.post("/jobs/{job_id}/events", dependencies=[Depends(require_worker_auth), rate_limit("jobs_events_write", 1200, 60, "worker_or_ip")])
 async def post_event(job_id: str, req: EventLogRequest):
     """Workers push real-time events here."""
     await _emit_event(job_id, req.source, req.level, req.message, req.worker_id)
     return {"status": "logged"}
 
-@router.get("/jobs/{job_id}/events")
-async def get_events(job_id: str, after: Optional[str] = Query(None)):
+@router.get("/jobs/{job_id}/events", dependencies=[rate_limit("jobs_events_read", 300, 60, "user_or_ip")])
+async def get_events(
+    job_id: str,
+    request: Request,
+    after: Optional[str] = Query(None),
+    caller: Dict[str, Any] = Depends(require_user_or_admin),
+):
     """Dashboard polls this to get new events."""
+    job = await db.db.jobs.find_one({"job_id": job_id})
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    require_job_access(job, request)
+
     query = {"job_id": job_id}
     if after:
         query["timestamp"] = {"$gt": after}
@@ -1207,30 +1329,66 @@ async def get_events(job_id: str, after: Optional[str] = Query(None)):
 
 # ── Results / Download Endpoints ──
 
-@router.get("/jobs/{job_id}/results")
-async def list_results(job_id: str, request: Request):
+@router.get("/jobs/{job_id}/results", dependencies=[rate_limit("jobs_results", 60, 60, "user_or_ip")])
+async def list_results(
+    job_id: str,
+    request: Request,
+    caller: Dict[str, Any] = Depends(require_user_or_admin),
+):
     """List all processed result files for a completed job."""
     job = await db.db.jobs.find_one({"job_id": job_id})
-    if job is not None:
-        require_job_access(job, request)
-    files = storage.list_results(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    require_job_access(job, request)
+    files = await asyncio.to_thread(storage.list_results, job_id)
     return {"files": files}
 
-@router.get("/jobs/{job_id}/download")
-async def download_results(job_id: str, request: Request):
+@router.get("/jobs/{job_id}/download", dependencies=[rate_limit("jobs_download", 30, 60, "user_or_ip")])
+async def download_results(
+    job_id: str,
+    request: Request,
+    delivery: Optional[str] = Query(None),
+    caller: Dict[str, Any] = Depends(require_user_or_admin),
+):
     """
-    Delivers the master stitched deliverable ZIP if generated,
-    or dynamically packages all result chunks via streaming temp storage.
+    Delivers the master stitched deliverable ZIP via presigned redirect (or JSON URL) in remote/cloud S3 mode,
+    streams directly from S3 in local mode, or dynamically packages result chunks via temp storage.
     """
     job = await db.db.jobs.find_one({"job_id": job_id})
-    if job is not None:
-        require_job_access(job, request)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    require_job_access(job, request)
     files = await asyncio.to_thread(storage.list_results, job_id)
     if not files:
         raise HTTPException(status_code=404, detail="No results found for this job")
 
-    # If master stitched archive exists, stream it directly from MinIO
     master_key = f"{job_id}/results/{job_id}_master_results.zip"
+    has_master = any(f.get("key") == master_key for f in files)
+    settings = get_settings()
+    if (
+        has_master
+        and should_use_download_stream(storage)
+        and hasattr(storage, "generate_presigned_get")
+    ):
+        pub_url = (settings.minio_public_url or "").strip()
+        internal_url = (settings.minio_url or "").strip()
+        public_differs_from_internal = bool(
+            pub_url
+            and pub_url != internal_url
+            and "localhost" not in pub_url.lower()
+            and "127.0.0.1" not in pub_url
+        )
+        if settings.is_production or public_differs_from_internal:
+            signed_url = await asyncio.to_thread(storage.generate_presigned_get, master_key, 300)
+            if signed_url:
+                if (delivery or "").strip().lower() == "json":
+                    return {
+                        "download_url": signed_url,
+                        "filename": f"{job_id}_final_deliverable.zip",
+                    }
+                return RedirectResponse(url=signed_url, status_code=307)
+
+    # If master stitched archive exists, stream it directly from MinIO
     if should_use_download_stream(storage):
         try:
             body, content_length = await asyncio.to_thread(storage.open_download_stream, master_key)
@@ -1307,8 +1465,12 @@ async def download_results(job_id: str, request: Request):
     )
 
 
-@router.get("/jobs/{job_id}/report.json")
-async def download_job_report_json(job_id: str, request: Request):
+@router.get("/jobs/{job_id}/report.json", dependencies=[rate_limit("jobs_report", 30, 60, "user_or_ip")])
+async def download_job_report_json(
+    job_id: str,
+    request: Request,
+    caller: Dict[str, Any] = Depends(require_user_or_admin),
+):
     """Download structured JSON evaluation telemetry (worker count, per-worker chunks & times, total wall time)."""
     job = await db.db.jobs.find_one({"job_id": job_id})
     if not job:
@@ -1324,14 +1486,14 @@ async def download_job_report_json(job_id: str, request: Request):
 
 # ── Worker Heartbeat & Registry Endpoints ──
 
-@router.post("/workers/register", response_model=WorkerRegisterResponse, dependencies=[Depends(require_worker_auth)])
+@router.post("/workers/register", response_model=WorkerRegisterResponse, dependencies=[Depends(require_worker_auth), rate_limit("workers_register", 60, 60, "worker_or_ip")])
 async def register_worker(worker: WorkerRegisterRequest):
     worker_doc = worker.model_dump()
     worker_doc["status"] = "online"
     worker_doc["last_heartbeat"] = datetime.now(timezone.utc).isoformat()
     
     # Register lease in Redis
-    redis_manager.renew_lease(worker.worker_id, worker.pool_id)
+    await asyncio.to_thread(redis_manager.renew_lease, worker.worker_id, worker.pool_id)
     
     await db.db.workers.update_one(
         {"worker_id": worker.worker_id}, 
@@ -1341,20 +1503,32 @@ async def register_worker(worker: WorkerRegisterRequest):
     logger.info(f"Worker {worker.worker_id} registered with lease TTL {redis_manager.lease_ttl}s")
     return {"status": "registered", "heartbeat_interval": 5}
 
-@router.post("/workers/{worker_id}/heartbeat", response_model=WorkerHeartbeatResponse, dependencies=[Depends(require_worker_auth)])
+@router.post("/workers/{worker_id}/heartbeat", response_model=WorkerHeartbeatResponse, dependencies=[Depends(require_worker_auth), rate_limit("workers_heartbeat", 120, 60, "worker_or_ip")])
 async def worker_heartbeat(worker_id: str, pool_id: str = Query("public_pool")):
     """Ephemeral sliding-window heartbeat renewal (called every 5s by workers)."""
-    redis_manager.renew_lease(worker_id, pool_id)
+    await asyncio.to_thread(redis_manager.renew_lease, worker_id, pool_id)
     await db.db.workers.update_one(
         {"worker_id": worker_id},
-        {"$set": {"status": "online", "last_heartbeat": datetime.now(timezone.utc).isoformat()}}
+        {
+            "$set": {
+                "pool_id": pool_id,
+                "status": "online",
+                "last_heartbeat": datetime.now(timezone.utc).isoformat(),
+            },
+            "$setOnInsert": {
+                "worker_id": worker_id,
+                "capabilities": ["cpu"],
+                "system_info": {},
+            },
+        },
+        upsert=True,
     )
     return {"status": "acknowledged", "acknowledged": True}
 
-@router.get("/workers")
+@router.get("/workers", dependencies=[rate_limit("workers_list", 240, 60, "user_or_ip")])
 async def list_workers():
     """Lists all cluster workers and checks their real-time Redis lease status."""
-    active_worker_ids = set(redis_manager.get_active_workers())
+    active_worker_ids = set(await asyncio.to_thread(redis_manager.get_active_workers))
     workers = []
     cursor = db.db.workers.find().sort("worker_id", 1)
     async for w in cursor:
@@ -1417,7 +1591,16 @@ def _detect_master_network() -> Dict[str, Optional[str]]:
     }
 
 
-@router.get("/network-info", dependencies=[Depends(require_api_auth)])
+@router.get("/network-info", dependencies=[Depends(require_api_auth), rate_limit("network_info", 60, 60, "user_or_ip")])
 async def get_network_info():
-    """Return Master IP info so the dashboard generates copy-ready remote worker commands."""
-    return _detect_master_network()
+    """Return Master IP and cloud worker broker info for copy-ready worker commands."""
+    info: Dict[str, Any] = await asyncio.to_thread(_detect_master_network)
+    settings = get_settings()
+    info["worker_rabbitmq_url"] = (settings.worker_public_rabbitmq_url or "").strip() or None
+    info["worker_auth_token"] = (
+        ((settings.worker_auth_token or "").strip() or None)
+        if settings.expose_worker_command_token
+        else None
+    )
+    info["cloud_mode"] = settings.is_production
+    return info

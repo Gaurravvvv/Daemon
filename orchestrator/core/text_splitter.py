@@ -1,3 +1,4 @@
+import gc
 import io
 import json
 import logging
@@ -160,12 +161,17 @@ class TextSplitter:
         if ext in HTML_EXTENSIONS:
             if raw_text.strip():
                 record: Dict[str, Any] = {"doc_id": f"doc_{idx}", "text": raw_text}
+                del raw_text
                 if source_file:
                     record["source_file"] = source_file
                 yield record
             return
 
-        for doc_text in TextSplitter._iter_txt_documents(raw_text):
+        docs = TextSplitter._iter_txt_documents(raw_text)
+        del raw_text
+        docs.reverse()
+        while docs:
+            doc_text = docs.pop()
             record = {"doc_id": f"doc_{idx}", "text": doc_text}
             if source_file:
                 record["source_file"] = source_file
@@ -319,6 +325,8 @@ class TextSplitter:
                     rules=merged_rules,
                 )
             )
+            current_chunk_docs.clear()
 
+        gc.collect()
         logger.info(f"[TextSplitter] Successfully created and staged {len(tasks)} JSONL chunks in MinIO.")
         return tasks

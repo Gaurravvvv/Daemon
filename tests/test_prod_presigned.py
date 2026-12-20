@@ -210,7 +210,7 @@ def test_worker_storage_production_no_root_creds_uses_presigned_http(monkeypatch
         monkeypatch.setattr(worker_storage_mod.requests, "get", lambda *a, **kw: mock_get_cm)
         captured_put = {}
 
-        def _mock_put(url, data=None, timeout=None):
+        def _mock_put(url, data=None, timeout=None, headers=None, allow_redirects=None):
             captured_put["url"] = url
             captured_put["body"] = data.read()
             captured_put["timeout"] = timeout

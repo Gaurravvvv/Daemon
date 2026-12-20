@@ -363,3 +363,32 @@ export function LayersIcon({ className }: IconProps) {
     </SvgIcon>
   );
 }
+
+export function GoogleMarkIcon({ className = "" }: IconProps) {
+  return (
+    <svg
+      width="1em"
+      height="1em"
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+      className={`shrink-0 inline-block ${className}`.trim()}
+    >
+      <path
+        fill="#4285F4"
+        d="M23.49 12.27c0-.79-.07-1.55-.2-2.27H12v4.51h6.47a5.54 5.54 0 01-2.4 3.63v3.02h3.88c2.27-2.09 3.54-5.17 3.54-8.89z"
+      />
+      <path
+        fill="#34A853"
+        d="M12 24c3.24 0 5.96-1.07 7.95-2.91l-3.88-3.02c-1.07.72-2.45 1.15-4.07 1.15-3.13 0-5.78-2.11-6.73-4.96H1.26v3.12A12 12 0 0012 24z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M5.27 14.26A7.2 7.2 0 014.89 12c0-.78.14-1.54.38-2.26V6.62H1.26A12 12 0 000 12c0 1.94.46 3.77 1.26 5.38l4.01-3.12z"
+      />
+      <path
+        fill="#EA4335"
+        d="M12 4.78c1.76 0 3.34.61 4.59 1.8l3.44-3.44C17.95 1.19 15.23 0 12 0A12 12 0 001.26 6.62l4.01 3.12c.95-2.85 3.6-4.96 6.73-4.96z"
+      />
+    </svg>
+  );
+}

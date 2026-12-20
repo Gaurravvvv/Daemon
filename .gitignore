@@ -25,6 +25,7 @@ minio_data/
 # IDEs and Editors
 .vscode/
 .idea/
+pyrefly.toml
 *.swp
 *.swo
 
@@ -52,6 +53,7 @@ next-env.d.ts
 evaluation/
 datasets/
 test_data/
+generate_*.py
 *.csv
 *.jsonl
 cleaned_corpus_*
@@ -76,7 +78,6 @@ htmlcov/
 
 # Non-Runtime Docs, Reports, Slides, Papers, Designs & Planning Artifacts
 evaluation/
-EVALUATION_REPORT.md
 Sem1_Project_Report/
 survey paper/
 ppt/
@@ -84,6 +85,7 @@ ui_designs/
 MD/
 .planning/
 IMPLEMENTATION_PLAN.md
+DEPLOYMENT_PLAN.md
 DaeMon_Project_Abstract.docx
 DaeMon_Project_Abstract.pdf
 *.docx

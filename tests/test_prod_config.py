@@ -34,6 +34,12 @@ _ENV_KEYS = (
     "API_AUTH_TOKEN",
     "WORKER_AUTH_TOKEN",
     "JOB_TOKEN_SECRET",
+    "JWT_SECRET_KEY",
+    "FRONTEND_URL",
+    "MAX_UPLOAD_SIZE_BYTES",
+    "COORDINATOR_IDLE_POLL_SECONDS",
+    "WORKER_PUBLIC_RABBITMQ_URL",
+    "EXPOSE_WORKER_COMMAND_TOKEN",
     "DOCS_ENABLED",
 )
 
@@ -66,6 +72,8 @@ def test_development_defaults_and_validation():
 
 def test_production_missing_secrets_fails_fast(monkeypatch):
     monkeypatch.setenv("DAEMON_ENV", "production")
+    for k in ("JWT_SECRET_KEY", "JOB_TOKEN_SECRET", "FRONTEND_URL"):
+        monkeypatch.setenv(k, "")
     settings = get_settings(force_reload=True)
     assert settings.is_production is True
     assert settings.effective_docs_enabled is False
@@ -84,6 +92,9 @@ def test_production_missing_secrets_fails_fast(monkeypatch):
         "MINIO_URL",
         "API_AUTH_TOKEN",
         "WORKER_AUTH_TOKEN",
+        "JWT_SECRET_KEY",
+        "JOB_TOKEN_SECRET",
+        "FRONTEND_URL",
         "CORS_ORIGINS",
     ):
         assert expected_key in msg
@@ -129,6 +140,9 @@ def test_production_valid_config_and_cors_parsing(monkeypatch):
     monkeypatch.setenv("MINIO_SECRET_KEY", "prod_minio_secret_key_987654")
     monkeypatch.setenv("API_AUTH_TOKEN", "api_prod_token_1234567890")
     monkeypatch.setenv("WORKER_AUTH_TOKEN", "worker_prod_token_1234567890")
+    monkeypatch.setenv("JWT_SECRET_KEY", "jwt_prod_secret_key_at_least_32_characters_long")
+    monkeypatch.setenv("JOB_TOKEN_SECRET", "job_prod_hmac_secret_at_least_32_characters_long")
+    monkeypatch.setenv("FRONTEND_URL", "https://app.example.com")
     monkeypatch.setenv("CORS_ORIGINS", "https://app.example.com, https://admin.example.com")
 
     settings = get_settings(force_reload=True)
@@ -184,6 +198,9 @@ def test_main_lifespan_fails_fast_in_production_and_gates_docs(monkeypatch):
     monkeypatch.setenv("MINIO_SECRET_KEY", "prod_secret_key_1234")
     monkeypatch.setenv("API_AUTH_TOKEN", "api_prod_token_1234567890")
     monkeypatch.setenv("WORKER_AUTH_TOKEN", "worker_prod_token_1234567890")
+    monkeypatch.setenv("JWT_SECRET_KEY", "jwt_prod_secret_key_at_least_32_characters_long")
+    monkeypatch.setenv("JOB_TOKEN_SECRET", "job_prod_hmac_secret_at_least_32_characters_long")
+    monkeypatch.setenv("FRONTEND_URL", "https://app.example.com")
     monkeypatch.setenv("CORS_ORIGINS", "https://app.example.com")
     reset_settings_cache()
 

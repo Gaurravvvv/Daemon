@@ -220,8 +220,10 @@ class ImageProcessingStrategy:
         use_presigned_in = should_use_presigned_download(storage, raw_data_get_url)
         bucket = os.environ.get("MINIO_BUCKET", "daemon-jobs")
         object_name = ""
-        if raw_data_url.startswith("minio://"):
-            parts = raw_data_url.replace("minio://", "").split("/", 1)
+        if raw_data_url and str(raw_data_url).startswith("minio://"):
+            parts = str(raw_data_url)[len("minio://"):].split("/", 1)
+            if len(parts) != 2 or not parts[0] or not parts[1]:
+                raise ValueError(f"Malformed MinIO URL: {raw_data_url}")
             bucket = parts[0]
             object_name = parts[1]
         elif not use_presigned_in:
@@ -263,12 +265,11 @@ class ImageProcessingStrategy:
                 
             img_path = os.path.join(extract_dir, target_image_name)
             
-            # 4. Load image into array
+            # 4. Load image into array (context-managed so file handles close before rmtree on Windows)
             logger.info(f"Processing image {target_image_name} on [{device_name}]...")
-            img = Image.open(img_path)
-            if img.mode != 'RGB':
-                img = img.convert('RGB')
-            img_array = np.array(img)
+            with Image.open(img_path) as raw_img:
+                img = raw_img.convert('RGB') if raw_img.mode != 'RGB' else raw_img
+                img_array = np.array(img)
             
             start_time = time.time()
             
@@ -300,7 +301,8 @@ class ImageProcessingStrategy:
                         except Exception:
                             pass
 
-                    USE_GPU = False
+                    if "out of memory" not in str(gpu_err).lower():
+                        USE_GPU = False
                     edges_cpu = _sobel_edge_detect(img_array, use_gpu=False)
                     enhanced_cpu = _contrast_enhance(img_array, use_gpu=False)
                     actual_device = "CPU (fallback)"

@@ -4,10 +4,12 @@ import os
 import threading
 import time
 import traceback
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
+from urllib.parse import parse_qs, urlsplit
 import uuid
 
 import pika
+import pika.exceptions
 import requests
 
 from strategies.image_processing import ImageProcessingStrategy
@@ -45,6 +47,8 @@ class TaskConsumer:
         self.announced_jobs = set()
         self.connection = None
         self.channel = None
+        self._ineligible_skips: Dict[str, int] = {}
+        self._consecutive_gpu_fallbacks: int = 0
 
     def _worker_headers(self) -> Optional[Dict[str, str]]:
         token = (os.environ.get("WORKER_AUTH_TOKEN") or "").strip()
@@ -75,7 +79,9 @@ class TaskConsumer:
     def connect(self, rabbitmq_url: str):
         try:
             parameters = pika.URLParameters(rabbitmq_url)
-            parameters.heartbeat = int(os.environ.get("RABBITMQ_HEARTBEAT", "60"))
+            query_params = parse_qs(urlsplit(rabbitmq_url).query)
+            if "heartbeat" not in query_params:
+                parameters.heartbeat = int(os.environ.get("RABBITMQ_HEARTBEAT", "60"))
             parameters.blocked_connection_timeout = 300
             parameters.socket_timeout = 10
             self.connection = pika.BlockingConnection(parameters)
@@ -120,6 +126,73 @@ class TaskConsumer:
             return ImageProcessingStrategy.execute(task_payload)
         raise UnsupportedStrategyError(f"Unsupported job strategy: {clean_type!r}")
 
+    def _nack_ineligible(self, ch, method, properties, task_id: str, job_id: str, warning_message: str) -> None:
+        """Back off exponentially before NACKing an ineligible task to prevent tight CPU/broker spin."""
+        header_attempts = 0
+        raw_headers = getattr(properties, "headers", None)
+        if isinstance(raw_headers, dict) and raw_headers.get("x-ineligible-count") is not None:
+            try:
+                header_attempts = max(0, int(raw_headers["x-ineligible-count"]))
+            except (TypeError, ValueError):
+                header_attempts = 0
+
+        task_key = task_id
+        local_attempts = self._ineligible_skips.get(task_key, 0)
+        attempt = max(header_attempts, local_attempts)
+        if len(self._ineligible_skips) > 512:
+            self._ineligible_skips.clear()
+        self._ineligible_skips[task_key] = attempt + 1
+
+        if attempt == 0 or attempt % 5 == 0:
+            self._emit(job_id, "WARNING", warning_message)
+
+        delay = min(15, 2 * (2 ** min(attempt, 3)))
+        time.sleep(delay)
+        ch.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
+
+    def _post_task_complete(
+        self,
+        job_id: str,
+        complete_payload: dict,
+        headers: Optional[Dict[str, str]],
+    ) -> Tuple[str, object]:
+        """Post task_complete with fast exponential retries on transient errors.
+
+        Returns ("ok", resp) on 2xx or ("terminal_4xx", resp) on permanent 4xx.
+        Raises RuntimeError if transient 5xx/429/network errors persist after retries.
+        """
+        backoffs = (0.5, 1.5, 3.0)
+        last_err: Optional[Exception] = None
+        last_status: Optional[int] = None
+
+        for attempt in range(len(backoffs) + 1):
+            try:
+                post_kwargs: Dict[str, object] = {"json": complete_payload, "timeout": 5}
+                if headers:
+                    post_kwargs["headers"] = headers
+                resp = requests.post(
+                    f"{self.orchestrator_url}/api/v1/jobs/{job_id}/task_complete",
+                    **post_kwargs,
+                )
+                if resp.ok:
+                    return "ok", resp
+
+                status_code = getattr(resp, "status_code", None)
+                if isinstance(status_code, int) and 400 <= status_code < 500 and status_code != 429:
+                    return "terminal_4xx", resp
+
+                last_status = status_code if isinstance(status_code, int) else None
+                last_err = RuntimeError(f"Orchestrator returned HTTP {status_code} for task_complete")
+            except requests.exceptions.RequestException as exc:
+                last_err = exc
+
+            if attempt < len(backoffs):
+                time.sleep(backoffs[attempt])
+
+        raise RuntimeError(
+            f"Failed to report task_complete for job {job_id} after retries (last_status={last_status}): {last_err}"
+        )
+
     def process_message(self, ch, method, properties, body):
         task_payload = None
         task_id = "unknown"
@@ -147,10 +220,14 @@ class TaskConsumer:
             # ── Compute Mode Gate ──
             if not self._check_compute_eligibility(task_payload):
                 logger.info(f"Task {task_id} requires GPU but this worker has no GPU. Requeuing...")
-                self._emit(job_id, "WARNING", f"{self.worker_id} skipped chunk {chunk_label} — requires GPU, this node is CPU-only. Requeued.")
-                time.sleep(2)  # Backoff delay to prevent tight CPU thrashing
-                # NACK + requeue so a GPU worker can pick it up
-                ch.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
+                self._nack_ineligible(
+                    ch,
+                    method,
+                    properties,
+                    str(task_id),
+                    job_id,
+                    f"{self.worker_id} skipped chunk {chunk_label} — requires GPU, this node is CPU-only. Requeued.",
+                )
                 return
 
             self._emit(job_id, "INFO", f"{self.worker_id} picked up chunk {chunk_label}/{total_chunks}")
@@ -191,14 +268,17 @@ class TaskConsumer:
             # Base daemon-worker containers without PyTorch must requeue training tasks for daemon-worker-train
             if clean_type in TRAINING_STRATEGY_ALIASES and ModelTrainingStrategy is None:
                 logger.warning(f"Task {task_id} requires PyTorch runtime (daemon-worker-train). Requeuing...")
-                self._emit(
+                self._nack_ineligible(
+                    ch,
+                    method,
+                    properties,
+                    str(task_id),
                     job_id,
-                    "WARNING",
                     f"{self.worker_id} lacks PyTorch runtime for training task - requeued for daemon-worker-train",
                 )
-                time.sleep(2)
-                ch.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
                 return
+
+            self._ineligible_skips.pop(str(task_id), None)
 
             # Best-effort in-flight claim for dead-worker orphan chunk recovery
             if isinstance(chunk_index, int) and not isinstance(chunk_index, bool) and job_id != "unknown":
@@ -239,11 +319,16 @@ class TaskConsumer:
 
                 worker_thread = threading.Thread(target=_run_target, daemon=True)
                 worker_thread.start()
+                pump_error_logged = False
                 while worker_thread.is_alive():
                     try:
-                        self.connection.process_data_events(time_limit=1)
-                    except Exception:
-                        pass
+                        self.connection.process_data_events(time_limit=0)
+                    except Exception as pump_err:
+                        if not pump_error_logged:
+                            pump_error_logged = True
+                            logger.warning(
+                                f"AMQP heartbeat pump detected connection error during task {task_id}: {pump_err}"
+                            )
                     worker_thread.join(timeout=0.05)
                 if exc_box:
                     raise exc_box[0]
@@ -254,75 +339,81 @@ class TaskConsumer:
             elapsed = round(time.time() - start_time, 2)
             actual_device = result.get("device") or device_tag
 
-            # If strategy fell back to CPU, dynamically demote worker to avoid claiming further gpu_only jobs
+            # Avoid permanently bricking has_gpu on a single transient OOM; only demote after 3 consecutive fallbacks
             if "fallback" in str(actual_device).lower() and self.gpu_info.get("has_gpu"):
-                logger.warning(f"GPU processing failed for {task_id}. Demoting worker {self.worker_id} to CPU mode.")
-                self.gpu_info["has_gpu"] = False
+                self._consecutive_gpu_fallbacks += 1
+                logger.warning(
+                    f"GPU processing fell back to CPU for {task_id} "
+                    f"(consecutive fallbacks: {self._consecutive_gpu_fallbacks})."
+                )
+                if self._consecutive_gpu_fallbacks >= 3:
+                    logger.warning(
+                        f"Repeated GPU failures for {self.worker_id}; demoting worker to CPU mode."
+                    )
+                    self.gpu_info["has_gpu"] = False
+            elif device_tag == "GPU":
+                self._consecutive_gpu_fallbacks = 0
 
             logger.info(f"Strategy completed for task {task_id}. Result: {result.get('status', 'unknown')}")
 
-            # Acknowledge the message (removes it from queue)
+            # Report task_complete BEFORE ACKing AMQP delivery so completion state is never lost on crash/network drop
+            complete_payload = {
+                "total_chunks": total_chunks,
+                "status": "success",
+                "chunk_index": chunk_index,
+                "worker_id": self.worker_id,
+                "execution_time_s": elapsed,
+                "device": str(actual_device),
+                "round": task_payload.get("round"),
+            }
+            if clean_type in TRAINING_STRATEGY_ALIASES:
+                complete_payload["num_samples"] = result.get("sample_count")
+                complete_payload["train_loss"] = result.get("loss")
+                complete_payload["train_acc"] = result.get("accuracy")
+
+            outcome, resp = self._post_task_complete(job_id, complete_payload, headers)
+            if outcome == "terminal_4xx":
+                status_code = getattr(resp, "status_code", 400)
+                logger.warning(
+                    f"Orchestrator rejected task_complete with terminal HTTP {status_code} for job {job_id}; ACKing message."
+                )
+                ch.basic_ack(delivery_tag=method.delivery_tag)
+                return
+
             ch.basic_ack(delivery_tag=method.delivery_tag)
 
-            # Ping Orchestrator to update progress
-            try:
-                complete_payload = {
-                    "total_chunks": total_chunks,
-                    "status": "success",
-                    "chunk_index": chunk_index,
-                    "worker_id": self.worker_id,
-                    "execution_time_s": elapsed,
-                    "device": str(actual_device),
-                    "round": task_payload.get("round"),
-                }
-                if clean_type in TRAINING_STRATEGY_ALIASES:
-                    complete_payload["num_samples"] = result.get("sample_count")
-                    complete_payload["train_loss"] = result.get("loss")
-                    complete_payload["train_acc"] = result.get("accuracy")
+            progress_data = resp.json()
+            new_progress = progress_data.get("progress", "?")
+            logger.info(f"Progress updated for job {job_id}: {new_progress}%")
 
-                post_kwargs = {"json": complete_payload, "timeout": 5}
-                if headers:
-                    post_kwargs["headers"] = headers
-                resp = requests.post(
-                    f"{self.orchestrator_url}/api/v1/jobs/{job_id}/task_complete",
-                    **post_kwargs,
-                )
-                if resp.ok:
-                    progress_data = resp.json()
-                    new_progress = progress_data.get("progress", "?")
-                    logger.info(f"Progress updated for job {job_id}: {new_progress}%")
-
-                    if clean_type in ("csv", "csv_cleaning", "tabular", "data_cleaning", "structured"):
-                        retained = result.get("retained_rows", "?")
-                        dups = result.get("duplicates_removed", 0)
-                        pii = result.get("pii_masked", 0)
-                        thr = result.get("throughput", 0)
-                        self._emit(job_id, "SUCCESS", f"{self.worker_id} cleaned chunk {chunk_label}/{total_chunks} [{actual_device}]: {retained} rows retained ({dups} dups dropped, {pii} PII scrubbed) at {thr} rows/s in {elapsed}s — progress: {new_progress}%")
-                    elif clean_type in ("text", "text_cleaning", "jsonl", "ndjson", "unstructured", "corpus", "llm_prep"):
-                        retained = result.get("retained_documents", "?")
-                        dups = result.get("duplicates_removed", 0)
-                        dropped = result.get("low_quality_dropped", 0)
-                        pii = result.get("pii_masked", 0)
-                        tokens = result.get("estimated_tokens", 0)
-                        thr = result.get("throughput", 0)
-                        self._emit(job_id, "SUCCESS", f"{self.worker_id} cleaned chunk {chunk_label}/{total_chunks} [{actual_device}]: {retained} docs retained ({dropped} low-quality, {dups} dups, {pii} PII scrubbed, ~{tokens} tokens) at {thr} docs/s in {elapsed}s — progress: {new_progress}%")
-                    elif clean_type in TRAINING_STRATEGY_ALIASES:
-                        round_num = result.get("round", task_payload.get("round", 1))
-                        samples = result.get("sample_count", "?")
-                        loss_val = result.get("loss", "?")
-                        acc_val = result.get("accuracy")
-                        acc_str = f", acc={acc_val:.4f}" if isinstance(acc_val, (int, float)) else ""
-                        self._emit(job_id, "SUCCESS", f"{self.worker_id} trained round {round_num} chunk {chunk_label}/{total_chunks} [{actual_device}]: {samples} samples, loss={loss_val}{acc_str} in {elapsed}s - progress: {new_progress}%")
-                    else:
-                        self._emit(job_id, "SUCCESS", f"{self.worker_id} completed chunk {chunk_label}/{total_chunks} [{actual_device}] in {elapsed}s — progress: {new_progress}%")
-                else:
-                    logger.warning(f"Orchestrator returned {resp.status_code} for progress update")
-                    self._emit(job_id, "SUCCESS", f"{self.worker_id} completed chunk {chunk_label}/{total_chunks} in {elapsed}s")
-            except requests.exceptions.RequestException as ping_err:
-                logger.error(f"Failed to ping orchestrator for progress: {ping_err}")
-                self._emit(job_id, "SUCCESS", f"{self.worker_id} completed chunk {chunk_label}/{total_chunks} in {elapsed}s")
+            if clean_type in ("csv", "csv_cleaning", "tabular", "data_cleaning", "structured"):
+                retained = result.get("retained_rows", "?")
+                dups = result.get("duplicates_removed", 0)
+                pii = result.get("pii_masked", 0)
+                thr = result.get("throughput", 0)
+                self._emit(job_id, "SUCCESS", f"{self.worker_id} cleaned chunk {chunk_label}/{total_chunks} [{actual_device}]: {retained} rows retained ({dups} dups dropped, {pii} PII scrubbed) at {thr} rows/s in {elapsed}s — progress: {new_progress}%")
+            elif clean_type in ("text", "text_cleaning", "jsonl", "ndjson", "unstructured", "corpus", "llm_prep"):
+                retained = result.get("retained_documents", "?")
+                dups = result.get("duplicates_removed", 0)
+                dropped = result.get("low_quality_dropped", 0)
+                pii = result.get("pii_masked", 0)
+                tokens = result.get("estimated_tokens", 0)
+                thr = result.get("throughput", 0)
+                self._emit(job_id, "SUCCESS", f"{self.worker_id} cleaned chunk {chunk_label}/{total_chunks} [{actual_device}]: {retained} docs retained ({dropped} low-quality, {dups} dups, {pii} PII scrubbed, ~{tokens} tokens) at {thr} docs/s in {elapsed}s — progress: {new_progress}%")
+            elif clean_type in TRAINING_STRATEGY_ALIASES:
+                round_num = result.get("round", task_payload.get("round", 1))
+                samples = result.get("sample_count", "?")
+                loss_val = result.get("loss", "?")
+                acc_val = result.get("accuracy")
+                acc_str = f", acc={acc_val:.4f}" if isinstance(acc_val, (int, float)) else ""
+                self._emit(job_id, "SUCCESS", f"{self.worker_id} trained round {round_num} chunk {chunk_label}/{total_chunks} [{actual_device}]: {samples} samples, loss={loss_val}{acc_str} in {elapsed}s - progress: {new_progress}%")
+            else:
+                self._emit(job_id, "SUCCESS", f"{self.worker_id} completed chunk {chunk_label}/{total_chunks} [{actual_device}] in {elapsed}s — progress: {new_progress}%")
 
             logger.info(f"Task {task_id} fully complete.")
+
+        except pika.exceptions.AMQPError:
+            raise
 
         except json.JSONDecodeError as e:
             logger.error(f"Failed to parse task message body: {e}")

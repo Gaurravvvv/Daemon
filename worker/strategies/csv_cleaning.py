@@ -66,7 +66,9 @@ class CSVCleaningStrategy:
         bucket = os.environ.get("MINIO_BUCKET", "daemon-jobs")
         object_name = ""
         if raw_data_url and str(raw_data_url).startswith("minio://"):
-            parts = str(raw_data_url).replace("minio://", "").split("/", 1)
+            parts = str(raw_data_url)[len("minio://"):].split("/", 1)
+            if len(parts) != 2 or not parts[0] or not parts[1]:
+                raise ValueError(f"Malformed MinIO URL: {raw_data_url}")
             bucket = parts[0]
             object_name = parts[1]
         elif not use_presigned_in:

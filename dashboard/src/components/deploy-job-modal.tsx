@@ -4,6 +4,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useRef,
   useState,
   type ReactNode,
@@ -14,6 +15,7 @@ import {
   API_BASE_URL,
   apiUrl,
   getAuthHeaders,
+  isLoopbackApiBase,
   setJobAccessToken,
 } from "@/lib/api";
 import { formatApiErrorDetail, type WorkloadType } from "@/lib/types";
@@ -145,6 +147,11 @@ function renderWorkloadIcon(id: WorkloadType, className = "text-[18px]") {
   }
 }
 
+const ALLOWED_DATASET_EXTENSIONS = [".csv", ".jsonl", ".ndjson", ".txt", ".zip"];
+const MAX_CLOUD_UPLOAD_BYTES = 250 * 1024 * 1024;
+const MAX_MODEL_FILE_BYTES = 1024 * 1024;
+const UPLOAD_TIMEOUT_MS = 180_000;
+
 interface DeployModalContextValue {
   isOpen: boolean;
   openDeployModal: () => void;
@@ -203,12 +210,33 @@ export function DeployModalProvider({ children }: { children: ReactNode }) {
     "idle" | "uploading" | "partitioning"
   >("idle");
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [coldStartHint, setColdStartHint] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const modelFileInputRef = useRef<HTMLInputElement>(null);
   const uploadXhrRef = useRef<XMLHttpRequest | null>(null);
+  const uploadErrorRef = useRef<HTMLDivElement>(null);
+  const coldStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (uploadError && uploadErrorRef.current) {
+      uploadErrorRef.current.scrollIntoView({
+        behavior: "smooth",
+        block: "nearest",
+      });
+    }
+  }, [uploadError]);
+
+  const clearColdStartTimer = useCallback(() => {
+    if (coldStartTimerRef.current !== null) {
+      clearTimeout(coldStartTimerRef.current);
+      coldStartTimerRef.current = null;
+    }
+    setColdStartHint(null);
+  }, []);
 
   const resetModalState = useCallback(() => {
+    clearColdStartTimer();
     setShowAdvanced(false);
     setJobName("");
     setSelectedJobType("csv_cleaning");
@@ -236,7 +264,7 @@ export function DeployModalProvider({ children }: { children: ReactNode }) {
     if (modelFileInputRef.current) {
       modelFileInputRef.current.value = "";
     }
-  }, []);
+  }, [clearColdStartTimer]);
 
   const openDeployModal = useCallback(() => {
     setIsOpen(true);
@@ -262,10 +290,49 @@ export function DeployModalProvider({ children }: { children: ReactNode }) {
   };
 
   const applySelectedDatasetFile = (file: File | null) => {
-    setSelectedFile(file);
     setUploadError(null);
-    if (!file) return;
+    if (!file) {
+      setSelectedFile(null);
+      return;
+    }
+
     const lower = file.name.toLowerCase();
+    const hasAllowedExtension = ALLOWED_DATASET_EXTENSIONS.some((ext) =>
+      lower.endsWith(ext)
+    );
+    if (!hasAllowedExtension) {
+      setSelectedFile(null);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
+      setUploadError(
+        "Unsupported file format. Please upload a .csv, .jsonl, .ndjson, .txt, or .zip file."
+      );
+      return;
+    }
+
+    if (file.size === 0) {
+      setSelectedFile(null);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
+      setUploadError("Selected file is empty.");
+      return;
+    }
+
+    if (!isLoopbackApiBase() && file.size > MAX_CLOUD_UPLOAD_BYTES) {
+      const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+      setSelectedFile(null);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
+      setUploadError(
+        `File exceeds the 250 MB cloud upload limit (selected ${sizeMb} MB).`
+      );
+      return;
+    }
+
+    setSelectedFile(file);
     if (selectedJobType === "model_training") {
       if (trainingMode === "preset") {
         if (
@@ -294,8 +361,10 @@ export function DeployModalProvider({ children }: { children: ReactNode }) {
       lower.endsWith(".txt")
     ) {
       setSelectedJobType("text_cleaning");
+      setComputeMode("cpu_only");
     } else if (lower.endsWith(".csv")) {
       setSelectedJobType("csv_cleaning");
+      setComputeMode("cpu_only");
     }
   };
 
@@ -317,6 +386,19 @@ export function DeployModalProvider({ children }: { children: ReactNode }) {
       return;
     }
 
+    if (selectedFile.size === 0) {
+      setUploadError("Selected file is empty.");
+      return;
+    }
+
+    if (!isLoopbackApiBase() && selectedFile.size > MAX_CLOUD_UPLOAD_BYTES) {
+      const sizeMb = (selectedFile.size / (1024 * 1024)).toFixed(1);
+      setUploadError(
+        `File exceeds the 250 MB cloud upload limit (selected ${sizeMb} MB).`
+      );
+      return;
+    }
+
     if (poolMode === "custom" && !resolvedPoolId) {
       setShowAdvanced(true);
       setUploadError("Please enter a custom target pool identifier.");
@@ -334,6 +416,18 @@ export function DeployModalProvider({ children }: { children: ReactNode }) {
       }
       if (!customModelFile) {
         setUploadError("Please select a custom model.py file to upload.");
+        return;
+      }
+      if (!customModelFile.name.toLowerCase().endsWith(".py")) {
+        setUploadError("Custom model script must be a .py file.");
+        return;
+      }
+      if (customModelFile.size === 0) {
+        setUploadError("Custom model.py file is empty.");
+        return;
+      }
+      if (customModelFile.size > MAX_MODEL_FILE_BYTES) {
+        setUploadError("Custom model.py must be 1 MB or smaller.");
         return;
       }
     }
@@ -420,6 +514,12 @@ export function DeployModalProvider({ children }: { children: ReactNode }) {
     setUploadProgress(0);
     setUploadStage("uploading");
     setUploadBytes({ loaded: 0, total: selectedFile.size });
+    clearColdStartTimer();
+    coldStartTimerRef.current = setTimeout(() => {
+      setColdStartHint(
+        "Waking up cloud orchestrator (Render Free instances can take 20-40s on cold start)..."
+      );
+    }, 5000);
 
     try {
       const data = await new Promise<{ job_id?: string; access_token?: string }>(
@@ -427,6 +527,7 @@ export function DeployModalProvider({ children }: { children: ReactNode }) {
           const xhr = new XMLHttpRequest();
           uploadXhrRef.current = xhr;
           xhr.open("POST", apiUrl("/api/v1/jobs/upload_and_submit"));
+          xhr.timeout = UPLOAD_TIMEOUT_MS;
           for (const [headerKey, headerVal] of Object.entries(
             getAuthHeaders()
           )) {
@@ -454,6 +555,7 @@ export function DeployModalProvider({ children }: { children: ReactNode }) {
 
           xhr.onload = () => {
             uploadXhrRef.current = null;
+            clearColdStartTimer();
             let parsed: {
               job_id?: string;
               access_token?: string;
@@ -470,6 +572,15 @@ export function DeployModalProvider({ children }: { children: ReactNode }) {
             }
             if (xhr.status >= 200 && xhr.status < 300) {
               resolve(parsed);
+            } else if (
+              (xhr.status === 502 || xhr.status === 503 || xhr.status === 504) &&
+              !parsed.detail
+            ) {
+              reject(
+                new Error(
+                  `Orchestrator service is waking up or temporarily unavailable (HTTP ${xhr.status}). Please retry in a few seconds.`
+                )
+              );
             } else {
               reject(
                 new Error(
@@ -482,8 +593,19 @@ export function DeployModalProvider({ children }: { children: ReactNode }) {
             }
           };
 
+          xhr.ontimeout = () => {
+            uploadXhrRef.current = null;
+            clearColdStartTimer();
+            reject(
+              new Error(
+                "Upload timed out after 180s. If the cloud orchestrator was cold-starting, please retry."
+              )
+            );
+          };
+
           xhr.onerror = () => {
             uploadXhrRef.current = null;
+            clearColdStartTimer();
             reject(
               new Error(
                 API_BASE_URL
@@ -495,6 +617,7 @@ export function DeployModalProvider({ children }: { children: ReactNode }) {
 
           xhr.onabort = () => {
             uploadXhrRef.current = null;
+            clearColdStartTimer();
             reject(new Error("UPLOAD_ABORTED"));
           };
 
@@ -885,7 +1008,8 @@ export function DeployModalProvider({ children }: { children: ReactNode }) {
                           : "Click to browse or drag and drop dataset file"}
                       </span>
                       <span className="font-mono text-[10px] text-secondary">
-                        Supported: .csv, .jsonl, .ndjson, .txt, .zip (up to 2 GB)
+                        Supported: .csv, .jsonl, .ndjson, .txt, .zip
+                        {!isLoopbackApiBase() ? " (max 250 MB)" : " (up to 2 GB)"}
                       </span>
                     </div>
                   )}
@@ -1437,11 +1561,19 @@ export function DeployModalProvider({ children }: { children: ReactNode }) {
                       style={{ width: `${uploadProgress}%` }}
                     />
                   </div>
+                  {coldStartHint && (
+                    <p className="text-[11px] font-mono text-secondary">
+                      {coldStartHint}
+                    </p>
+                  )}
                 </div>
               )}
 
               {uploadError && (
-                <div className="p-2.5 bg-error-crimson/10 border border-error-crimson/30 rounded-[8px] text-xs font-mono text-error-crimson flex items-start gap-2">
+                <div
+                  ref={uploadErrorRef}
+                  className="p-2.5 bg-error-crimson/10 border border-error-crimson/30 rounded-[8px] text-xs font-mono text-error-crimson flex items-start gap-2"
+                >
                   <AlertCircleIcon className="text-[15px] shrink-0 mt-0.5" />
                   <span>{uploadError}</span>
                 </div>

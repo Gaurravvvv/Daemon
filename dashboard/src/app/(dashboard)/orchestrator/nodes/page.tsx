@@ -34,6 +34,7 @@ function statusChipClasses(status: JobStatus): string {
     case "processing":
       return "border-success-emerald/40 text-success-emerald bg-success-emerald/10";
     case "partitioning":
+    case "stitching":
       return "border-accent-indigo/40 text-accent-indigo bg-accent-indigo/10";
     case "failed":
       return "border-error-crimson/40 text-error-crimson bg-error-crimson/10";
@@ -51,12 +52,17 @@ export default function ClusterNodesTaskListPage() {
 
   useEffect(() => {
     let cancelled = false;
+    let inFlight = false;
+    let activeController: AbortController | null = null;
 
     const loadData = async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
+      activeController = new AbortController();
       try {
         const [jobsRes, workersRes] = await Promise.allSettled([
-          apiFetch("/api/v1/jobs"),
-          apiFetch("/api/v1/workers"),
+          apiFetch("/api/v1/jobs?scope=mine", { signal: activeController.signal }),
+          apiFetch("/api/v1/workers", { signal: activeController.signal }),
         ]);
         if (cancelled) return;
 
@@ -84,7 +90,12 @@ export default function ClusterNodesTaskListPage() {
               `Failed to load jobs (HTTP ${jobsRes.value.status}).`
             );
           }
-        } else {
+        } else if (
+          !(
+            jobsRes.reason instanceof DOMException &&
+            jobsRes.reason.name === "AbortError"
+          )
+        ) {
           errMsg = "Unable to reach orchestrator API. Showing showcase task.";
         }
 
@@ -110,6 +121,9 @@ export default function ClusterNodesTaskListPage() {
             "Unable to reach orchestrator API. Showcase cluster remains available."
           );
         }
+      } finally {
+        inFlight = false;
+        activeController = null;
       }
     };
 
@@ -117,6 +131,7 @@ export default function ClusterNodesTaskListPage() {
     const timer = setInterval(loadData, 4000);
     return () => {
       cancelled = true;
+      activeController?.abort();
       clearInterval(timer);
     };
   }, []);
@@ -361,7 +376,9 @@ export default function ClusterNodesTaskListPage() {
                             }
                           />
                           <span>
-                            {String(job.status || "unknown").toUpperCase()}
+                            {job.status === "stitching"
+                              ? "STITCHING DELIVERABLES..."
+                              : String(job.status || "unknown").toUpperCase()}
                           </span>
                         </span>
                       </td>

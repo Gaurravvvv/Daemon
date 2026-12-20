@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from core.config import get_settings
 from services.database import db
+from services.job_helpers import compute_wall_time_seconds
 from services.rabbitmq import rabbitmq_client
 from services.redis_client import redis_manager
 from services.storage import attach_presigned_urls, should_use_download_stream, storage, upload_from_path_or_bytes
@@ -487,6 +488,32 @@ class StateAggregator:
                 return
             await db.db.jobs.update_one({"job_id": job_id}, {"$set": {"stitched": True}})
 
+        if int(job.get("completed_chunks") or 0) == 0:
+            completed_at_iso = job.get("completed_at") or datetime.now(timezone.utc).isoformat()
+            await db.db.jobs.update_one(
+                {"job_id": job_id},
+                {
+                    "$set": {
+                        "status": "failed",
+                        "stitched": False,
+                        "completed_at": completed_at_iso,
+                    }
+                },
+            )
+            now = datetime.now(timezone.utc)
+            await db.db.job_events.insert_one(
+                {
+                    "job_id": job_id,
+                    "timestamp": now.isoformat(),
+                    "created_at_dt": now,
+                    "source": "ORCHESTRATOR",
+                    "level": "ERROR",
+                    "message": "Job failed: zero chunks completed successfully.",
+                }
+            )
+            logger.warning(f"Job {job_id} had 0 completed chunks; marked failed instead of stitching.")
+            return
+
         exec_stats = _compute_execution_stats(job)
         job_type = str(job.get("job_type", "image")).lower()
 
@@ -646,12 +673,21 @@ async def _requeue_orphaned_chunks(dead_worker_ids: Set[str]) -> None:
         requeue_counts = dict(job.get("requeue_counts") or {})
         pool_id = job.get("pool_id") or "public_pool"
         is_training = job.get("job_type") == "model_training"
+        current_round = int(job.get("current_round") or 1)
 
         for chunk_key, entry in in_flight.items():
             if not isinstance(entry, dict):
                 continue
             wid = entry.get("worker_id")
             if wid not in dead_worker_ids:
+                continue
+
+            entry_round = int(entry.get("round") or 1)
+            if is_training and entry_round != current_round:
+                await db.db.jobs.update_one(
+                    {"job_id": job_id},
+                    {"$unset": {f"in_flight_chunks.{chunk_key}": ""}},
+                )
                 continue
 
             if chunk_key in completed_keys:
@@ -667,7 +703,7 @@ async def _requeue_orphaned_chunks(dead_worker_ids: Set[str]) -> None:
                 base_manifest = _reconstruct_training_manifest(
                     job,
                     int(entry.get("chunk_index", 0)),
-                    int(entry.get("round") or job.get("current_round") or 1),
+                    current_round,
                 )
 
             now = datetime.now(timezone.utc)
@@ -679,17 +715,20 @@ async def _requeue_orphaned_chunks(dead_worker_ids: Set[str]) -> None:
                 requeued_task["requeue_count"] = next_requeue
                 requeued_task = attach_presigned_urls(requeued_task, storage)
 
+                claim_filter: Dict[str, Any] = {
+                    "job_id": job_id,
+                    "status": "processing",
+                    "completed_chunk_keys": {"$ne": chunk_key},
+                }
+                if is_training:
+                    claim_filter["current_round"] = current_round
                 claim_ops = {
                     "$unset": {f"in_flight_chunks.{chunk_key}": ""},
                     "$inc": {f"requeue_counts.{chunk_key}": 1},
                 }
                 if hasattr(db.db.jobs, "find_one_and_update"):
                     claimed = await db.db.jobs.find_one_and_update(
-                        {
-                            "job_id": job_id,
-                            "status": "processing",
-                            "completed_chunk_keys": {"$ne": chunk_key},
-                        },
+                        claim_filter,
                         claim_ops,
                         return_document=True,
                     )
@@ -719,13 +758,31 @@ async def _requeue_orphaned_chunks(dead_worker_ids: Set[str]) -> None:
                 inc_ops: Dict[str, int] = {"failed_chunks": 1}
                 if is_training:
                     inc_ops["round_failed_chunks"] = 1
-                await db.db.jobs.update_one(
-                    {"job_id": job_id},
-                    {
-                        "$unset": {f"in_flight_chunks.{chunk_key}": ""},
-                        "$inc": inc_ops,
-                    },
-                )
+                exhaust_filter: Dict[str, Any] = {
+                    "job_id": job_id,
+                    "status": "processing",
+                    "completed_chunk_keys": {"$ne": chunk_key},
+                }
+                if is_training:
+                    exhaust_filter["current_round"] = current_round
+                exhaust_ops: Dict[str, Any] = {
+                    "$unset": {f"in_flight_chunks.{chunk_key}": ""},
+                    "$inc": inc_ops,
+                    "$addToSet": {"completed_chunk_keys": chunk_key},
+                }
+                if hasattr(db.db.jobs, "find_one_and_update"):
+                    updated_job = await db.db.jobs.find_one_and_update(
+                        exhaust_filter,
+                        exhaust_ops,
+                        return_document=True,
+                    )
+                    if not updated_job:
+                        continue
+                else:
+                    await db.db.jobs.update_one({"job_id": job_id}, exhaust_ops)
+                    updated_job = await db.db.jobs.find_one({"job_id": job_id})
+
+                completed_keys.add(chunk_key)
                 await db.db.job_events.insert_one(
                     {
                         "job_id": job_id,
@@ -740,41 +797,162 @@ async def _requeue_orphaned_chunks(dead_worker_ids: Set[str]) -> None:
                     }
                 )
 
+                if updated_job and updated_job.get("status") == "processing":
+                    if is_training:
+                        shards_per_round = int(
+                            updated_job.get("shards_per_round") or updated_job.get("total_chunks") or 1
+                        )
+                        round_completed = int(updated_job.get("round_completed_chunks") or 0)
+                        round_failed = int(updated_job.get("round_failed_chunks") or 0)
+                        if round_completed + round_failed >= shards_per_round:
+                            if round_completed == 0:
+                                completed_at_iso = datetime.now(timezone.utc).isoformat()
+                                wall_time_s = compute_wall_time_seconds(updated_job.get("created_at"), completed_at_iso)
+                                fail_set: Dict[str, Any] = {
+                                    "status": "failed",
+                                    "round_aggregating": None,
+                                    "completed_at": completed_at_iso,
+                                    "total_systems_used": len(updated_job.get("workers_participated") or []),
+                                }
+                                if wall_time_s is not None:
+                                    fail_set["wall_time_seconds"] = wall_time_s
+                                await db.db.jobs.update_one({"job_id": job_id}, {"$set": fail_set})
+                            else:
+                                agg_claimed = None
+                                if hasattr(db.db.jobs, "find_one_and_update"):
+                                    agg_claimed = await db.db.jobs.find_one_and_update(
+                                        {
+                                            "job_id": job_id,
+                                            "current_round": current_round,
+                                            "round_aggregating": {"$ne": current_round},
+                                            "status": "processing",
+                                        },
+                                        {"$set": {"round_aggregating": current_round}},
+                                        return_document=True,
+                                    )
+                                else:
+                                    await db.db.jobs.update_one(
+                                        {"job_id": job_id},
+                                        {"$set": {"round_aggregating": current_round}},
+                                    )
+                                    agg_claimed = updated_job
+                                if agg_claimed is not None:
+                                    from core.coordinator_tasks import execute_aggregate_round
+
+                                    await execute_aggregate_round(
+                                        job_id,
+                                        current_round,
+                                        db_obj=db,
+                                        rmq_obj=rabbitmq_client,
+                                        storage_obj=storage,
+                                    )
+                    else:
+                        total = int(updated_job.get("total_chunks") or 1)
+                        completed = int(updated_job.get("completed_chunks") or 0)
+                        failed = int(updated_job.get("failed_chunks") or 0)
+                        if completed + failed >= total:
+                            completed_at_iso = datetime.now(timezone.utc).isoformat()
+                            wall_time_s = compute_wall_time_seconds(updated_job.get("created_at"), completed_at_iso)
+                            workers_used = updated_job.get("workers_participated") or []
+                            if completed == 0:
+                                fail_set = {
+                                    "status": "failed",
+                                    "completed_at": completed_at_iso,
+                                    "total_systems_used": len(workers_used),
+                                }
+                                if wall_time_s is not None:
+                                    fail_set["wall_time_seconds"] = wall_time_s
+                                await db.db.jobs.update_one({"job_id": job_id}, {"$set": fail_set})
+                            else:
+                                stitch_set: Dict[str, Any] = {
+                                    "status": "stitching",
+                                    "progress": 100,
+                                    "stitched": False,
+                                    "completed_at": completed_at_iso,
+                                    "total_systems_used": len(workers_used),
+                                }
+                                if wall_time_s is not None:
+                                    stitch_set["wall_time_seconds"] = wall_time_s
+                                await db.db.jobs.update_one({"job_id": job_id}, {"$set": stitch_set})
+
 
 async def monitor_jobs():
     """
     Continuous background loop that:
-    1. Acquires a Redis leader lock so only one orchestrator replica runs sweeps.
-    2. Monitors jobs where all tasks have finished to trigger the StateAggregator.
-    3. Reaps expired worker leases (sub-15s TTL churn recovery) and requeues orphaned chunks.
+    1. Pauses Redis leader/lease polling when 0 active/stitching jobs exist (Upstash quota protection).
+    2. Acquires a Redis leader lock so only one orchestrator replica runs sweeps.
+    3. Monitors finished processing jobs and recovers stalled stitching/unstitched jobs.
+    4. Reaps expired worker leases (sub-15s TTL churn recovery) and requeues orphaned chunks.
     """
     logger.info("Starting background state aggregator & node reaper loop...")
     redis_manager.connect()
     instance_id = f"orch-{uuid.uuid4().hex[:8]}"
 
     while True:
+        settings = get_settings()
+        poll_interval = max(1, settings.coordinator_poll_interval_seconds or 4)
+        idle_interval = max(1, settings.coordinator_idle_poll_seconds or 30)
+        slept_interval = poll_interval
         try:
+            if db.db is None:
+                await asyncio.sleep(idle_interval)
+                continue
+
+            processing_jobs: List[Dict[str, Any]] = []
+            async for job in db.db.jobs.find({"status": "processing"}):
+                processing_jobs.append(job)
+
+            stitching_jobs: List[Dict[str, Any]] = []
+            async for job in db.db.jobs.find({"status": "stitching"}):
+                stitching_jobs.append(job)
+
+            unstitched_jobs: List[Dict[str, Any]] = []
+            async for job in db.db.jobs.find({"status": "completed", "stitched": {"$ne": True}}):
+                if job.get("stitched") is False or not job.get("final_result_url"):
+                    unstitched_jobs.append(job)
+
+            if not processing_jobs and not stitching_jobs and not unstitched_jobs:
+                slept_interval = idle_interval
+                await asyncio.sleep(idle_interval)
+                continue
+
             is_leader = (
                 redis_manager.acquire_leader_lock("monitor_jobs", instance_id, ttl=12)
                 if hasattr(redis_manager, "acquire_leader_lock")
                 else True
             )
             if not is_leader:
-                await asyncio.sleep(4)
+                await asyncio.sleep(poll_interval)
                 continue
 
-            # 1. Check for processing jobs that have completed all chunks but aren't stitched yet
-            cursor = db.db.jobs.find({"status": "processing"})
-            async for job in cursor:
+            # 1a. Recover stalled stitching / unstitched jobs
+            for job in stitching_jobs + unstitched_jobs:
+                if job.get("stitched"):
+                    continue
+                logger.info(f"Recovering stalled stitch for job {job['job_id']} (status={job.get('status')})...")
+                await StateAggregator.stitch_results(job["job_id"])
+
+            # 1b. Check for processing jobs that have completed all chunks but aren't stitched yet
+            for job in processing_jobs:
                 if job.get("stitched"):
                     continue
                 if job.get("job_type") == "model_training" and job.get("current_round", 1) < job.get("total_rounds", 1):
                     continue
-                total = job.get("total_chunks", 1)
-                completed = job.get("completed_chunks", 0)
+                total = int(job.get("total_chunks", 1) or 1)
+                completed = int(job.get("completed_chunks", 0) or 0)
+                failed = int(job.get("failed_chunks", 0) or 0)
                 if completed >= total and total > 0:
                     logger.info(f"Job {job['job_id']} reached 100% completion ({completed}/{total}). Triggering stitcher...")
                     await StateAggregator.stitch_results(job["job_id"])
+                elif completed + failed >= total and total > 0:
+                    if completed == 0:
+                        completed_at_iso = datetime.now(timezone.utc).isoformat()
+                        await db.db.jobs.update_one(
+                            {"job_id": job["job_id"]},
+                            {"$set": {"status": "failed", "completed_at": completed_at_iso}},
+                        )
+                    else:
+                        await StateAggregator.stitch_results(job["job_id"])
 
             # 2. Ephemeral Worker Churn Reaper: Update worker registry status & recover orphaned chunks
             active_ids = set(redis_manager.get_active_workers())
@@ -783,7 +961,6 @@ async def monitor_jobs():
             async for worker in worker_cursor:
                 wid = worker.get("worker_id")
                 if wid and wid not in active_ids:
-                    # Lease expired: mark offline
                     await db.db.workers.update_one(
                         {"worker_id": wid},
                         {"$set": {"status": "offline", "last_churn": datetime.now(timezone.utc).isoformat()}}
@@ -797,5 +974,4 @@ async def monitor_jobs():
         except Exception as e:
             logger.error(f"Error in aggregator & reaper loop: {e}")
 
-        # Poll every 4 seconds
-        await asyncio.sleep(4)
+        await asyncio.sleep(slept_interval)

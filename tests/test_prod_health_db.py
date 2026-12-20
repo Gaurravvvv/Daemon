@@ -26,12 +26,15 @@ def test_ensure_indexes_creates_unique_compound_and_bson_ttl(monkeypatch):
     fake_jobs.create_index = AsyncMock()
     fake_workers = MagicMock()
     fake_workers.create_index = AsyncMock()
+    fake_users = MagicMock()
+    fake_users.create_index = AsyncMock()
     fake_events = MagicMock()
     fake_events.create_index = AsyncMock()
 
     fake_db = MagicMock()
     fake_db.jobs = fake_jobs
     fake_db.workers = fake_workers
+    fake_db.users = fake_users
     fake_db.job_events = fake_events
 
     orig_db = db_mod.db.db
@@ -42,8 +45,13 @@ def test_ensure_indexes_creates_unique_compound_and_bson_ttl(monkeypatch):
         db_mod.db.db = orig_db
         reset_settings_cache()
 
-    fake_jobs.create_index.assert_awaited_once_with("job_id", unique=True)
+    assert fake_jobs.create_index.await_count == 2
+    fake_jobs.create_index.assert_any_await("job_id", unique=True)
+    fake_jobs.create_index.assert_any_await("created_by")
     fake_workers.create_index.assert_awaited_once_with("worker_id", unique=True)
+    assert fake_users.create_index.await_count == 2
+    fake_users.create_index.assert_any_await("user_id", unique=True)
+    fake_users.create_index.assert_any_await("email", unique=True)
     assert fake_events.create_index.await_count == 2
     fake_events.create_index.assert_any_await([("job_id", 1), ("timestamp", 1)])
     fake_events.create_index.assert_any_await("created_at_dt", expireAfterSeconds=86400)

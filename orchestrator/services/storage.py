@@ -26,18 +26,25 @@ class MinioStorage:
         self.access_key = settings.effective_minio_access_key
         self.secret_key = settings.effective_minio_secret_key
         self.bucket_name = settings.minio_bucket
+        self.region_name = (settings.minio_region or "us-east-1").strip() or "us-east-1"
 
-        s3_config = Config(
-            signature_version="s3v4",
-            connect_timeout=3,
-            retries={"max_attempts": 2},
-        )
+        s3_config_kwargs: Dict[str, Any] = {
+            "signature_version": "s3v4",
+            "connect_timeout": 5,
+            "retries": {"max_attempts": 2},
+            "request_checksum_calculation": "when_required",
+            "response_checksum_validation": "when_required",
+        }
+        if settings.s3_addressing_style != "auto":
+            s3_config_kwargs["s3"] = {"addressing_style": settings.s3_addressing_style}
+        s3_config = Config(**s3_config_kwargs)
         if self.endpoint:
             self.s3 = boto3.client(
                 "s3",
                 endpoint_url=self.endpoint,
                 aws_access_key_id=self.access_key,
                 aws_secret_access_key=self.secret_key,
+                region_name=self.region_name,
                 config=s3_config,
             )
         else:
@@ -52,6 +59,7 @@ class MinioStorage:
                     endpoint_url=self.public_endpoint,
                     aws_access_key_id=self.access_key,
                     aws_secret_access_key=self.secret_key,
+                    region_name=self.region_name,
                     config=s3_config,
                 )
         else:
@@ -65,7 +73,12 @@ class MinioStorage:
         try:
             self.s3.head_bucket(Bucket=self.bucket_name)
             self._bucket_checked = True
-        except ClientError:
+        except ClientError as head_err:
+            err_code = str(head_err.response.get("Error", {}).get("Code") or "")
+            if err_code in ("403", "AccessDenied"):
+                # Scoped bucket-only credentials (common on R2/B2) cannot create buckets; assume pre-created.
+                self._bucket_checked = True
+                return
             logger.info(f"Bucket {self.bucket_name} not found. Creating it...")
             try:
                 self.s3.create_bucket(Bucket=self.bucket_name)
@@ -80,43 +93,50 @@ class MinioStorage:
         self._ensure_bucket_exists()
         try:
             contents = await file.read()
-            self.s3.put_object(
-                Bucket=self.bucket_name,
-                Key=object_name,
-                Body=contents,
-                ContentType=file.content_type,
-            )
+            put_kwargs: Dict[str, Any] = {
+                "Bucket": self.bucket_name,
+                "Key": object_name,
+                "Body": contents,
+            }
+            if file.content_type:
+                put_kwargs["ContentType"] = file.content_type
+            self.s3.put_object(**put_kwargs)
             logger.info(f"Successfully uploaded {object_name} to MinIO")
             return f"minio://{self.bucket_name}/{object_name}"
         except Exception as e:
             logger.error(f"Failed to upload {object_name}: {e}")
             raise e
 
-    def upload_bytes(self, data: bytes, object_name: str, content_type: str = "application/octet-stream") -> str:
+    def upload_bytes(self, data: bytes, object_name: str, content_type: Optional[str] = "application/octet-stream") -> str:
         """Upload raw in-memory bytes directly to MinIO."""
         self._ensure_bucket_exists()
         try:
-            self.s3.put_object(
-                Bucket=self.bucket_name,
-                Key=object_name,
-                Body=data,
-                ContentType=content_type,
-            )
+            put_kwargs: Dict[str, Any] = {
+                "Bucket": self.bucket_name,
+                "Key": object_name,
+                "Body": data,
+            }
+            if content_type:
+                put_kwargs["ContentType"] = content_type
+            self.s3.put_object(**put_kwargs)
             logger.info(f"Successfully uploaded {object_name} ({len(data)} bytes) to MinIO")
             return f"minio://{self.bucket_name}/{object_name}"
         except Exception as e:
             logger.error(f"Failed to upload bytes to {object_name}: {e}")
             raise e
 
-    def upload_file_path(self, file_path: str, object_name: str, content_type: str = "application/octet-stream") -> str:
+    def upload_file_path(self, file_path: str, object_name: str, content_type: Optional[str] = "application/octet-stream") -> str:
         """Stream a local file from disk to MinIO using S3 multipart upload."""
         self._ensure_bucket_exists()
         try:
+            upload_kwargs: Dict[str, Any] = {}
+            if content_type:
+                upload_kwargs["ExtraArgs"] = {"ContentType": content_type}
             self.s3.upload_file(
                 file_path,
                 self.bucket_name,
                 object_name,
-                ExtraArgs={"ContentType": content_type},
+                **upload_kwargs,
             )
             logger.info(f"Successfully uploaded {object_name} from disk to MinIO")
             return f"minio://{self.bucket_name}/{object_name}"
@@ -125,21 +145,53 @@ class MinioStorage:
             raise e
 
     def list_results(self, job_id: str) -> list:
-        """List all result files for a job in MinIO."""
+        """List all result files for a job in MinIO (paginated past 1,000 objects)."""
         try:
             prefix = f"{job_id}/results/"
-            response = self.s3.list_objects_v2(Bucket=self.bucket_name, Prefix=prefix)
             files = []
-            for obj in response.get("Contents", []):
-                files.append({
-                    "key": obj["Key"],
-                    "filename": obj["Key"].split("/")[-1],
-                    "size": obj["Size"],
-                })
+            continuation_token: Optional[str] = None
+            while True:
+                list_kwargs: Dict[str, Any] = {"Bucket": self.bucket_name, "Prefix": prefix}
+                if continuation_token:
+                    list_kwargs["ContinuationToken"] = continuation_token
+                response = self.s3.list_objects_v2(**list_kwargs)
+                for obj in response.get("Contents", []):
+                    files.append({
+                        "key": obj["Key"],
+                        "filename": obj["Key"].split("/")[-1],
+                        "size": obj["Size"],
+                    })
+                if not response.get("IsTruncated"):
+                    break
+                continuation_token = response.get("NextContinuationToken")
+                if not continuation_token:
+                    break
             return files
         except Exception as e:
             logger.error(f"Failed to list results for {job_id}: {e}")
             return []
+
+    def delete_prefix(self, prefix: str) -> int:
+        """Best-effort delete all S3 objects under a key prefix."""
+        if self.s3 is None or not prefix:
+            return 0
+        deleted = 0
+        continuation_token: Optional[str] = None
+        while True:
+            list_kwargs: Dict[str, Any] = {"Bucket": self.bucket_name, "Prefix": prefix}
+            if continuation_token:
+                list_kwargs["ContinuationToken"] = continuation_token
+            response = self.s3.list_objects_v2(**list_kwargs)
+            keys = [{"Key": obj["Key"]} for obj in response.get("Contents", []) if obj.get("Key")]
+            if keys:
+                self.s3.delete_objects(Bucket=self.bucket_name, Delete={"Objects": keys, "Quiet": True})
+                deleted += len(keys)
+            if not response.get("IsTruncated"):
+                break
+            continuation_token = response.get("NextContinuationToken")
+            if not continuation_token:
+                break
+        return deleted
 
     def download_file(self, object_key: str) -> bytes:
         """Download a file from MinIO and return its bytes."""
@@ -157,7 +209,7 @@ class MinioStorage:
 
     def parse_minio_key(self, minio_url_or_key: str) -> Tuple[str, str]:
         """Extract (bucket, key) from a minio://bucket/key URI or raw object key."""
-        raw = str(minio_url_or_key or "").strip()
+        raw = (minio_url_or_key or "").strip()
         if raw.startswith("minio://"):
             stripped = raw[len("minio://"):]
             parts = stripped.split("/", 1)
@@ -173,10 +225,10 @@ class MinioStorage:
         """Generate a SigV4 presigned GET URL signed against the public MinIO endpoint."""
         if not object_key_or_url or self.presigner_s3 is None:
             return None
-        bucket, key = self.parse_minio_key(str(object_key_or_url))
+        bucket, key = self.parse_minio_key(object_key_or_url)
         if not key:
             return None
-        ttl = int(expires_in or get_settings().presigned_url_ttl_seconds)
+        ttl = expires_in or get_settings().presigned_url_ttl_seconds
         return self.presigner_s3.generate_presigned_url(
             "get_object",
             Params={"Bucket": bucket, "Key": key},
@@ -191,7 +243,7 @@ class MinioStorage:
         """Generate a SigV4 presigned PUT URL signed against the public MinIO endpoint."""
         if not object_key or self.presigner_s3 is None:
             return None
-        ttl = int(expires_in or get_settings().presigned_url_ttl_seconds)
+        ttl = expires_in or get_settings().presigned_url_ttl_seconds
         return self.presigner_s3.generate_presigned_url(
             "put_object",
             Params={"Bucket": self.bucket_name, "Key": object_key},
@@ -206,7 +258,9 @@ class MinioStorage:
             self.s3.head_bucket(Bucket=self.bucket_name)
             return True
         except ClientError as exc:
-            code = str((exc.response or {}).get("Error", {}).get("Code", ""))
+            code = (exc.response or {}).get("Error", {}).get("Code", "")
+            if code in ("403", "AccessDenied"):
+                return True
             if code in ("404", "NoSuchBucket"):
                 try:
                     self.s3.list_buckets()

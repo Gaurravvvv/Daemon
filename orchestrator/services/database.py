@@ -1,5 +1,7 @@
 import logging
+from typing import Any
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo.errors import OperationFailure
 
 from core.config import get_settings
 
@@ -7,8 +9,8 @@ logger = logging.getLogger(__name__)
 
 
 class MongoDB:
-    client: AsyncIOMotorClient = None
-    db = None
+    client: Any = None
+    db: Any = None
 
 
 db = MongoDB()
@@ -20,9 +22,21 @@ async def ensure_indexes() -> None:
         return
     settings = get_settings()
     await db.db.jobs.create_index("job_id", unique=True)
+    await db.db.jobs.create_index("created_by")
     await db.db.workers.create_index("worker_id", unique=True)
+    await db.db.users.create_index("user_id", unique=True)
+    await db.db.users.create_index("email", unique=True)
     await db.db.job_events.create_index([("job_id", 1), ("timestamp", 1)])
-    await db.db.job_events.create_index("created_at_dt", expireAfterSeconds=settings.event_ttl_seconds)
+    try:
+        await db.db.job_events.create_index("created_at_dt", expireAfterSeconds=settings.event_ttl_seconds)
+    except OperationFailure as exc:
+        if getattr(exc, "code", None) == 85 or "IndexOptionsConflict" in str(exc):
+            logger.warning(
+                "MongoDB job_events TTL index already exists with different options (%s); keeping existing index.",
+                exc,
+            )
+        else:
+            raise
 
 
 async def connect_to_mongo():
@@ -31,8 +45,8 @@ async def connect_to_mongo():
     mongo_uri = settings.effective_mongo_uri
     db.client = AsyncIOMotorClient(
         mongo_uri,
-        serverSelectionTimeoutMS=3000,
-        connectTimeoutMS=3000,
+        serverSelectionTimeoutMS=10000,
+        connectTimeoutMS=10000,
     )
     db.db = db.client[settings.mongo_db_name]
     try:
