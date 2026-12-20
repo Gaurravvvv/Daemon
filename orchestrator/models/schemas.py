@@ -7,7 +7,7 @@ class JobSubmitRequest(BaseModel):
     pool_id: str = Field(..., description="Target pool (e.g., public_pool, user_1_pool)")
     raw_data_url: str = Field(..., description="MinIO URL to raw dataset")
     compute_mode: str = Field(default="cpu_only", description="Compute mode: cpu_only or gpu_only")
-    split_count: Optional[int] = Field(default=10, description="Number of task partitions")
+    split_count: Optional[int] = Field(default=10, ge=1, le=200, description="Number of task partitions (1..200)")
     parameters: Optional[Dict[str, Any]] = Field(default={}, description="Job specific params")
     rules: Optional[Dict[str, Any]] = Field(default=None, description="Optional cleaning rules for csv_cleaning / text_cleaning")
     password: Optional[str] = Field(default=None, description="Optional job access password")

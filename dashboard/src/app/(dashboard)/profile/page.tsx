@@ -52,19 +52,40 @@ export default function ProfilePage() {
   const [passwordSaving, setPasswordSaving] = useState(false);
   const [passwordMessage, setPasswordMessage] = useState<string | null>(null);
   const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
 
     const loadProfile = async () => {
       try {
-        const res = await apiFetch("/api/v1/auth/me");
-        if (!res.ok || cancelled) return;
+        const res = await apiFetch("/api/v1/auth/me", {
+          signal: controller.signal,
+        });
+        if (cancelled) return;
+        if (!res.ok) {
+          let detail: unknown = null;
+          try {
+            const errBody = (await res.json()) as { detail?: unknown };
+            detail = errBody?.detail;
+          } catch {
+            detail = null;
+          }
+          setLoadError(
+            formatApiErrorDetail(
+              detail,
+              `Failed to refresh account profile (HTTP ${res.status}).`
+            )
+          );
+          return;
+        }
         const data = (await res.json()) as {
           user?: typeof user;
           jobs_created?: number;
         };
         if (cancelled || !data.user) return;
+        setLoadError(null);
         updateStoredAuthUser(data.user);
         setFirstName(data.user.first_name);
         setLastName(data.user.last_name);
@@ -73,14 +94,17 @@ export default function ProfilePage() {
         setJobsCreated(
           typeof data.jobs_created === "number" ? data.jobs_created : 0
         );
-      } catch {
-        // Keep cached session details if offline briefly
+      } catch (err) {
+        if (!cancelled && !(err instanceof DOMException && err.name === "AbortError")) {
+          setLoadError("Unable to reach orchestrator API to refresh account profile.");
+        }
       }
     };
 
     loadProfile();
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, []);
 
@@ -202,7 +226,6 @@ export default function ProfilePage() {
 
   const handleSignOut = () => {
     clearAuthSession();
-    router.push("/");
   };
 
   return (
@@ -235,6 +258,13 @@ export default function ProfilePage() {
       </div>
 
       {/* Identity Overview Banner */}
+      {loadError && (
+        <div className="p-3 bg-error-crimson/10 border border-error-crimson/30 rounded-[10px] text-xs font-mono text-error-crimson flex items-center gap-2">
+          <AlertCircleIcon className="text-[15px] shrink-0" />
+          <span>{loadError}</span>
+        </div>
+      )}
+
       <div className="studio-card p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
         <div className="flex items-center gap-4 min-w-0">
           <div className="w-14 h-14 rounded-full bg-primary/15 border border-primary/40 text-primary font-mono text-lg font-bold flex items-center justify-center shrink-0">

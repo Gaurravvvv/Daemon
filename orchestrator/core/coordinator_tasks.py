@@ -57,7 +57,7 @@ async def execute_aggregate_round(
         return {"status": "not_found", "job_id": job_id}
 
     current_round = int(job.get("current_round") or 1)
-    if job.get("status") != "processing" or current_round != int(round_num):
+    if job.get("status") != "processing" or current_round != round_num:
         return {
             "status": "ignored_stale_round",
             "job_id": job_id,
@@ -155,7 +155,8 @@ async def execute_aggregate_round(
     final_set: Dict[str, Any] = {
         "latest_global_weights_url": global_weights_url,
         "progress": 100,
-        "status": "completed",
+        "status": "stitching",
+        "stitched": False,
         "completed_at": completed_at_iso,
         "total_systems_used": len(workers_used),
         "round_aggregating": None,

@@ -1,14 +1,17 @@
+import concurrent.futures
 import json
 import logging
 import threading
 import time
-from typing import Any, Callable, List
+from typing import Any, Callable, List, Optional
 
 import pika
 
 from core.config import get_settings
 
 logger = logging.getLogger(__name__)
+
+_MAX_COORDINATOR_RETRIES = 3
 
 
 class RabbitMQClient:
@@ -20,14 +23,20 @@ class RabbitMQClient:
         self.channel: Any = None
         self.url = get_settings().effective_rabbitmq_url
 
+    @staticmethod
+    def _build_parameters(url: str, default_heartbeat: int) -> pika.URLParameters:
+        parameters = pika.URLParameters(url)
+        if parameters.heartbeat is None:
+            parameters.heartbeat = default_heartbeat
+        parameters.blocked_connection_timeout = 300
+        parameters.socket_timeout = 5
+        return parameters
+
     def _connect_unlocked(self) -> bool:
         try:
             settings = get_settings()
             self.url = settings.effective_rabbitmq_url
-            parameters = pika.URLParameters(self.url)
-            parameters.heartbeat = settings.rabbitmq_heartbeat
-            parameters.blocked_connection_timeout = 300
-            parameters.socket_timeout = 5
+            parameters = self._build_parameters(self.url, settings.rabbitmq_heartbeat)
             self.connection = pika.BlockingConnection(parameters)
             self.channel = self.connection.channel()
             logger.info("Successfully connected to RabbitMQ.")
@@ -66,52 +75,114 @@ class RabbitMQClient:
         self,
         handler: Callable[[dict], None],
         stop_event: threading.Event,
+        on_exhausted: Optional[Callable[[dict, Exception], None]] = None,
     ) -> None:
-        """Consume coordinator tasks on a dedicated connection with reconnect backoff."""
+        """Consume coordinator tasks with AMQP heartbeat pumping and bounded poison-message retries."""
         backoff = 1
-        while not stop_event.is_set():
-            conn = None
-            try:
-                settings = get_settings()
-                queue_name = settings.coordinator_queue
-                params = pika.URLParameters(settings.effective_rabbitmq_url)
-                params.heartbeat = settings.rabbitmq_heartbeat
-                params.blocked_connection_timeout = 300
-                params.socket_timeout = 5
-                conn = pika.BlockingConnection(params)
-                ch = conn.channel()
-                ch.queue_declare(queue=queue_name, durable=True)
-                ch.basic_qos(prefetch_count=1)
-                backoff = 1
-                logger.info("Coordinator consumer connected to RabbitMQ queue '%s'.", queue_name)
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="coordinator-task-exec",
+        ) as executor:
+            while not stop_event.is_set():
+                conn = None
+                try:
+                    settings = get_settings()
+                    queue_name = settings.coordinator_queue
+                    params = self._build_parameters(
+                        settings.effective_rabbitmq_url,
+                        settings.rabbitmq_heartbeat,
+                    )
+                    conn = pika.BlockingConnection(params)
+                    ch = conn.channel()
+                    ch.queue_declare(queue=queue_name, durable=True)
+                    ch.basic_qos(prefetch_count=1)
+                    backoff = 1
+                    logger.info("Coordinator consumer connected to RabbitMQ queue '%s'.", queue_name)
 
-                for method, _props, body in ch.consume(queue=queue_name, inactivity_timeout=1.0):
-                    if stop_event.is_set():
-                        break
-                    if method is None:
-                        continue
-                    try:
-                        payload = json.loads(body.decode("utf-8"))
-                        handler(payload)
-                        ch.basic_ack(delivery_tag=method.delivery_tag)
-                    except Exception as task_err:
-                        logger.error("Coordinator task failed (%s); requeuing.", task_err)
+                    for method, props, body in ch.consume(queue=queue_name, inactivity_timeout=1.0):
+                        if stop_event.is_set():
+                            break
+                        if method is None:
+                            continue
+
                         try:
-                            ch.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
+                            payload = json.loads(body.decode("utf-8"))
+                        except Exception as decode_err:
+                            logger.error("Dropping malformed coordinator message (%s).", decode_err)
+                            ch.basic_ack(delivery_tag=method.delivery_tag)
+                            continue
+
+                        try:
+                            future = executor.submit(handler, payload)
+                            while True:
+                                if stop_event.is_set():
+                                    break
+                                try:
+                                    future.result(timeout=1.5)
+                                    break
+                                except concurrent.futures.TimeoutError:
+                                    conn.process_data_events(time_limit=0)
+                            if stop_event.is_set() and not future.done():
+                                break
+                            ch.basic_ack(delivery_tag=method.delivery_tag)
+                        except Exception as task_err:
+                            headers = dict(getattr(props, "headers", None) or {})
+                            try:
+                                retries = int(headers.get("x-daemon-retries", 0) or 0)
+                            except (TypeError, ValueError):
+                                retries = 0
+
+                            if retries < _MAX_COORDINATOR_RETRIES:
+                                next_retry = retries + 1
+                                headers["x-daemon-retries"] = next_retry
+                                logger.warning(
+                                    "Coordinator task failed (%s); republishing retry %d/%d.",
+                                    task_err,
+                                    next_retry,
+                                    _MAX_COORDINATOR_RETRIES,
+                                )
+                                try:
+                                    repub_props = pika.BasicProperties(delivery_mode=2, headers=headers)
+                                    ch.basic_publish(
+                                        exchange="",
+                                        routing_key=queue_name,
+                                        body=body,
+                                        properties=repub_props,
+                                    )
+                                    ch.basic_ack(delivery_tag=method.delivery_tag)
+                                except Exception as repub_err:
+                                    logger.error("Failed to republish coordinator task (%s); nacking.", repub_err)
+                                    try:
+                                        ch.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
+                                    except Exception:
+                                        pass
+                            else:
+                                logger.error(
+                                    "Coordinator task exhausted %d retries (%s); marking job failed and acking.",
+                                    _MAX_COORDINATOR_RETRIES,
+                                    task_err,
+                                )
+                                if on_exhausted is not None:
+                                    try:
+                                        on_exhausted(payload, task_err)
+                                    except Exception as cb_err:
+                                        logger.warning("Coordinator on_exhausted callback failed: %s", cb_err)
+                                try:
+                                    ch.basic_ack(delivery_tag=method.delivery_tag)
+                                except Exception:
+                                    pass
+                except Exception as exc:
+                    if not stop_event.is_set():
+                        logger.warning("Coordinator RabbitMQ consumer disconnected (%s); retrying in %ds...", exc, backoff)
+                        stop_event.wait(backoff)
+                        backoff = min(30, backoff * 2)
+                finally:
+                    if conn is not None:
+                        try:
+                            if not getattr(conn, "is_closed", True):
+                                conn.close()
                         except Exception:
                             pass
-            except Exception as exc:
-                if not stop_event.is_set():
-                    logger.warning("Coordinator RabbitMQ consumer disconnected (%s); retrying in %ds...", exc, backoff)
-                    stop_event.wait(backoff)
-                    backoff = min(30, backoff * 2)
-            finally:
-                if conn is not None:
-                    try:
-                        if not getattr(conn, "is_closed", True):
-                            conn.close()
-                    except Exception:
-                        pass
 
     def publish_tasks(self, pool_id: str, tasks: List[dict]) -> None:
         """Declare queue once and publish a batch of persistent tasks under one lock."""
@@ -159,7 +230,7 @@ class RabbitMQClient:
                     logger.info(f"Successfully re-published task to queue '{pool_id}'")
 
     def check_health(self) -> bool:
-        """Return True when RabbitMQ connection and channel are healthy."""
+        """Return True when RabbitMQ connection and channel are actively reachable."""
         with self._lock:
             try:
                 if (
@@ -168,9 +239,19 @@ class RabbitMQClient:
                     and self.channel
                     and not getattr(self.channel, "is_closed", True)
                 ):
-                    return True
+                    try:
+                        self.connection.process_data_events(time_limit=0)
+                        return True
+                    except Exception:
+                        self.connection = None
+                        self.channel = None
                 if self._connect_unlocked():
-                    return bool(self.connection and not getattr(self.connection, "is_closed", True))
+                    return bool(
+                        self.connection
+                        and not getattr(self.connection, "is_closed", True)
+                        and self.channel
+                        and not getattr(self.channel, "is_closed", True)
+                    )
                 return False
             except Exception:
                 return False

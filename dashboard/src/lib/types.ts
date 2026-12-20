@@ -1,6 +1,7 @@
 export type JobStatus =
   | "partitioning"
   | "processing"
+  | "stitching"
   | "completed"
   | "halted"
   | "failed"
@@ -156,6 +157,9 @@ export interface WorkerNetworkInfo {
   tailscale_ip?: string | null;
   lan_ip?: string | null;
   env?: string;
+  worker_rabbitmq_url?: string | null;
+  worker_auth_token?: string | null;
+  cloud_mode?: boolean;
 }
 
 interface ValidationErrorItem {

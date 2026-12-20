@@ -118,9 +118,11 @@ def test_login_rate_limit_enforces_429_with_retry_after(rate_limit_client):
     assert blocked.headers.get("X-RateLimit-Remaining") == "0"
 
 
-def test_rate_limit_headers_on_200_responses(rate_limit_client):
+def test_rate_limit_headers_on_200_responses(rate_limit_client, monkeypatch):
+    monkeypatch.setenv("API_AUTH_TOKEN", "rate-limit-test-api-token")
+    reset_settings_cache()
     client, _ = rate_limit_client
-    res = client.get("/api/v1/jobs")
+    res = client.get("/api/v1/jobs", headers={"X-API-Token": "rate-limit-test-api-token"})
     assert res.status_code == 200
     assert res.headers.get("X-RateLimit-Limit") == "240"
     assert res.headers.get("X-RateLimit-Remaining") == "239"
@@ -188,4 +190,4 @@ def test_trust_proxy_headers_controls_forwarded_ip(monkeypatch):
 
     monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
     reset_settings_cache()
-    assert _extract_client_ip(req) == "203.0.113.55"
+    assert _extract_client_ip(req) == "10.0.0.2"

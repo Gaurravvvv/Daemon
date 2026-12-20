@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { apiFetch } from "@/lib/api";
@@ -28,11 +28,38 @@ import {
   UserIcon,
 } from "@/components/icons";
 
+function subscribeDesktopViewport(callback: () => void): () => void {
+  if (
+    typeof window === "undefined" ||
+    typeof window.matchMedia !== "function"
+  ) {
+    return () => {};
+  }
+  const mq = window.matchMedia("(min-width: 768px)");
+  mq.addEventListener("change", callback);
+  return () => mq.removeEventListener("change", callback);
+}
+
+function getDesktopViewportSnapshot(): boolean {
+  if (
+    typeof window === "undefined" ||
+    typeof window.matchMedia !== "function"
+  ) {
+    return false;
+  }
+  return window.matchMedia("(min-width: 768px)").matches;
+}
+
 function DashboardShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const { openDeployModal } = useDeployModal();
   const { token, user, role: storedRole } = useAuthSession();
+  const isDesktopViewport = useSyncExternalStore(
+    subscribeDesktopViewport,
+    getDesktopViewportSnapshot,
+    () => false
+  );
 
   const isOrchestratorRoute = pathname?.startsWith("/orchestrator") ?? false;
   const isWorkerRoute = pathname?.startsWith("/worker") ?? false;
@@ -105,13 +132,12 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
 
   const handleSignOut = () => {
     clearAuthSession();
-    router.push("/");
+    router.replace("/login");
   };
 
-  return (
-    <>
-      {/* Mobile Console Guard (< 768px) */}
-      <div className="min-h-screen flex md:hidden items-center justify-center bg-background p-6">
+  if (!isDesktopViewport) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-background p-6">
         <div className="w-full max-w-sm studio-card shadow-xl p-6 text-center space-y-4">
           <div className="w-12 h-12 rounded-[12px] bg-primary/10 border border-primary/30 text-primary flex items-center justify-center mx-auto">
             <MonitorIcon className="text-[24px]" />
@@ -134,10 +160,14 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
           </Link>
         </div>
       </div>
+    );
+  }
 
+  return (
+    <>
       {/* Desktop Split-Screen Studio Shell (>= 768px) */}
       <div
-        className="hidden md:flex h-screen max-h-screen overflow-hidden bg-background"
+        className="flex h-screen max-h-screen overflow-hidden bg-background"
         suppressHydrationWarning
       >
         <aside className="w-16 shrink-0 border-r border-border-base bg-surface flex flex-col items-center py-4 gap-3 z-40">

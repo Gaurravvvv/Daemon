@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import logging
 import os
 import threading
@@ -8,6 +9,7 @@ from typing import Dict
 os.environ.setdefault("ORCHESTRATOR_ROLE", "coordinator")
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
 from api.routes import evaluate_readiness
 from core.aggregator import monitor_jobs
@@ -19,6 +21,36 @@ from services.redis_client import redis_manager
 from services.storage import storage
 
 logger = logging.getLogger(__name__)
+
+
+async def _mark_coordinator_job_failed(job_id: str, err: Exception) -> None:
+    """Best-effort mark an active job failed after coordinator task retries are exhausted."""
+    if not job_id or db.db is None:
+        return
+    try:
+        now = datetime.now(timezone.utc)
+        await db.db.jobs.update_one(
+            {"job_id": job_id, "status": {"$in": ["partitioning", "processing", "stitching"]}},
+            {
+                "$set": {
+                    "status": "failed",
+                    "round_aggregating": None,
+                    "completed_at": now.isoformat(),
+                }
+            },
+        )
+        await db.db.job_events.insert_one(
+            {
+                "job_id": job_id,
+                "timestamp": now.isoformat(),
+                "created_at_dt": now,
+                "source": "COORDINATOR",
+                "level": "ERROR",
+                "message": f"Coordinator task exhausted retries and marked job failed: {err}",
+            }
+        )
+    except Exception as mark_err:
+        logger.warning("Could not mark job %s failed after retry exhaustion: %s", job_id, mark_err)
 
 
 @asynccontextmanager
@@ -40,13 +72,25 @@ async def lifespan(app: FastAPI):
         )
         future.result()
 
+    def _sync_on_exhausted(payload: Dict[str, object], err: Exception) -> None:
+        job_id = str(payload.get("job_id") or "").strip()
+        if not job_id:
+            return
+        future = asyncio.run_coroutine_threadsafe(
+            _mark_coordinator_job_failed(job_id, err),
+            loop,
+        )
+        future.result(timeout=5)
+
     consumer_thread = threading.Thread(
         target=rabbitmq_client.consume_coordinator_tasks,
         args=(_sync_dispatch, stop_event),
+        kwargs={"on_exhausted": _sync_on_exhausted},
         name="coordinator-rmq-consumer",
         daemon=True,
     )
     consumer_thread.start()
+    app.state.started = True
     app.state.stop_event = stop_event
     app.state.consumer_thread = consumer_thread
     app.state.monitor_task = asyncio.create_task(monitor_jobs())
@@ -56,18 +100,22 @@ async def lifespan(app: FastAPI):
         settings.coordinator_queue,
         settings.daemon_env,
     )
-    yield
-
-    stop_event.set()
-    monitor_task = getattr(app.state, "monitor_task", None)
-    if monitor_task is not None:
-        monitor_task.cancel()
-        await asyncio.gather(monitor_task, return_exceptions=True)
-    if consumer_thread.is_alive():
-        consumer_thread.join(timeout=3)
-    rabbitmq_client.close()
-    redis_manager.close()
-    await close_mongo_connection()
+    try:
+        yield
+    finally:
+        stop_event.set()
+        monitor_task = getattr(app.state, "monitor_task", None)
+        if monitor_task is not None:
+            monitor_task.cancel()
+            await asyncio.gather(monitor_task, return_exceptions=True)
+        if consumer_thread.is_alive():
+            consumer_thread.join(timeout=3)
+        app.state.started = False
+        app.state.consumer_thread = None
+        app.state.monitor_task = None
+        rabbitmq_client.close()
+        redis_manager.close()
+        await close_mongo_connection()
 
 
 app = FastAPI(
@@ -93,11 +141,39 @@ async def root():
 @app.get("/healthz")
 async def healthz():
     settings = get_settings()
+    started = bool(getattr(app.state, "started", False))
     consumer_thread = getattr(app.state, "consumer_thread", None)
+    monitor_task = getattr(app.state, "monitor_task", None)
+
+    consumer_alive = bool(consumer_thread and consumer_thread.is_alive())
+    monitor_alive = bool(monitor_task and not monitor_task.done())
+
+    if started:
+        healthy = consumer_alive and monitor_alive
+    else:
+        healthy = True
+        if consumer_thread is not None and not consumer_alive:
+            healthy = False
+        if monitor_task is not None and not monitor_alive:
+            healthy = False
+
+    if not healthy:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unhealthy",
+                "service": "orchestrator-coordinator",
+                "consumer_alive": consumer_alive,
+                "monitor_alive": monitor_alive,
+                "env": settings.daemon_env,
+            },
+        )
+
     return {
         "status": "ok",
         "service": "orchestrator-coordinator",
-        "consumer_alive": bool(consumer_thread and consumer_thread.is_alive()),
+        "consumer_alive": consumer_alive,
+        "monitor_alive": monitor_alive,
         "env": settings.daemon_env,
     }
 

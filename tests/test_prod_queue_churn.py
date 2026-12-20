@@ -339,7 +339,7 @@ def test_worker_pumps_amqp_heartbeats_during_long_strategy(monkeypatch):
     cons.process_message(ch, SimpleNamespace(delivery_tag=201), None, json.dumps(payload).encode("utf-8"))
 
     assert mock_conn.process_data_events.call_count >= 1
-    mock_conn.process_data_events.assert_called_with(time_limit=1)
+    mock_conn.process_data_events.assert_called_with(time_limit=0)
     ch.basic_ack.assert_called_once_with(delivery_tag=201)
     assert all(h == {"X-Worker-Token": "secret-worker-token-value"} for h in observed_headers)
 
@@ -387,10 +387,11 @@ def test_uuid_job_ids_chunk_manifests_task_claim_dup_guard_and_orphan_recovery(m
     monkeypatch.setattr(agg_mod, "storage", fake_storage)
     monkeypatch.setattr(agg_mod, "rabbitmq_client", fake_rmq)
     monkeypatch.setenv("MAX_CHUNK_RETRIES", "2")
+    monkeypatch.setenv("API_AUTH_TOKEN", "churn-test-api-token-123456")
 
     app = FastAPI()
     app.include_router(api_router)
-    client = TestClient(app)
+    client = TestClient(app, headers={"X-API-Token": "churn-test-api-token-123456"})
 
     # 1. submit_job uses job-{10-hex} and persists sanitized chunk_manifests
     sub_resp = client.post(

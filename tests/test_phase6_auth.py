@@ -399,8 +399,9 @@ def test_job_ownership_scoping_and_pool_visibility(phase6_env):
     assert len(mine_a) == 1 and mine_a[0]["job_id"] == job_a_id
     assert len(mine_b) == 0
 
-    # Worker pool view still sees active pool tasks
-    pool_jobs = client.get("/api/v1/jobs?scope=pool").json()["jobs"]
+    # Unauthenticated scope=pool is also rejected with 401; authenticated user sees active pool tasks
+    assert client.get("/api/v1/jobs?scope=pool").status_code == 401
+    pool_jobs = client.get("/api/v1/jobs?scope=pool", headers={"Authorization": f"Bearer {token_b}"}).json()["jobs"]
     assert any(j["job_id"] == job_a_id for j in pool_jobs)
 
     # Bob cannot halt or delete Alice's job (403); Alice can halt/delete her own

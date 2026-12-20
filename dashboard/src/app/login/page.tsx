@@ -27,17 +27,27 @@ import {
   RefreshIcon,
 } from "@/components/icons";
 
+function isSafeStudioRedirect(raw: string | null): raw is string {
+  return Boolean(
+    raw &&
+      !raw.startsWith("//") &&
+      (raw.startsWith("/orchestrator") ||
+        raw.startsWith("/worker") ||
+        raw.startsWith("/profile"))
+  );
+}
+
 function resolveSafeRedirect(
   rawRedirect: string | null,
   fallbackRole: StudioRole
 ): { path: string; role: StudioRole } {
-  if (rawRedirect && rawRedirect.startsWith("/worker")) {
-    return { path: rawRedirect, role: "worker" };
-  }
-  if (rawRedirect && rawRedirect.startsWith("/orchestrator")) {
-    return { path: rawRedirect, role: "orchestrator" };
-  }
-  if (rawRedirect && rawRedirect.startsWith("/profile")) {
+  if (isSafeStudioRedirect(rawRedirect)) {
+    if (rawRedirect.startsWith("/worker")) {
+      return { path: rawRedirect, role: "worker" };
+    }
+    if (rawRedirect.startsWith("/orchestrator")) {
+      return { path: rawRedirect, role: "orchestrator" };
+    }
     return { path: rawRedirect, role: fallbackRole };
   }
   return {
@@ -147,6 +157,15 @@ function LoginInner() {
   };
 
   const handleGoogleLogin = () => {
+    try {
+      if (isSafeStudioRedirect(redirectParam)) {
+        window.sessionStorage.setItem("daemon_oauth_redirect", redirectParam);
+      } else {
+        window.sessionStorage.removeItem("daemon_oauth_redirect");
+      }
+    } catch {
+      /* ignore sessionStorage restrictions */
+    }
     window.location.href = apiUrl(
       `/api/v1/auth/google/login?role=${encodeURIComponent(intendedRole)}`
     );

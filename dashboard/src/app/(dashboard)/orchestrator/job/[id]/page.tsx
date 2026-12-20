@@ -6,7 +6,7 @@ import { useRouter } from "next/navigation";
 import { StyledSelect } from "@/components/styled-select";
 import {
   apiFetch,
-  buildDownloadUrl,
+  downloadArtifact,
   getJobAccessToken,
   setJobAccessToken,
 } from "@/lib/api";
@@ -53,6 +53,7 @@ function statusBadgeClasses(status: JobStatus): string {
     case "processing":
       return "border-success-emerald/40 text-success-emerald bg-success-emerald/10";
     case "partitioning":
+    case "stitching":
       return "border-accent-indigo/40 text-accent-indigo bg-accent-indigo/10";
     case "failed":
       return "border-error-crimson/40 text-error-crimson bg-error-crimson/10";
@@ -170,9 +171,11 @@ function OrchestratorJobContent({ jobId }: { jobId: string }) {
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [isUnlocking, setIsUnlocking] = useState(false);
 
-  // Halt state
+  // Halt & Download state
   const [isHalting, setIsHalting] = useState(false);
   const [haltError, setHaltError] = useState<string | null>(null);
+  const [downloadingType, setDownloadingType] = useState<"zip" | "report" | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
 
   const lastTimestampRef = useRef<string | null>(null);
   const terminalLogsRef = useRef<HTMLDivElement>(null);
@@ -181,10 +184,18 @@ function OrchestratorJobContent({ jobId }: { jobId: string }) {
   // Poll job detail every 3s
   useEffect(() => {
     let cancelled = false;
+    let inFlight = false;
+    let activeController: AbortController | null = null;
 
     const fetchJob = async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
+      activeController = new AbortController();
       try {
-        const res = await apiFetch(`/api/v1/jobs/${jobId}`, { jobId });
+        const res = await apiFetch(`/api/v1/jobs/${jobId}`, {
+          jobId,
+          signal: activeController.signal,
+        });
         if (cancelled) return;
         if (!res.ok) {
           if (res.status === 404) {
@@ -208,10 +219,13 @@ function OrchestratorJobContent({ jobId }: { jobId: string }) {
           setJob(data);
           setJobPollError(null);
         }
-      } catch {
-        if (!cancelled) {
+      } catch (err) {
+        if (!cancelled && !(err instanceof DOMException && err.name === "AbortError")) {
           setJobPollError("Lost connection to orchestrator API. Retrying...");
         }
+      } finally {
+        inFlight = false;
+        activeController = null;
       }
     };
 
@@ -219,6 +233,7 @@ function OrchestratorJobContent({ jobId }: { jobId: string }) {
     const interval = setInterval(fetchJob, 3000);
     return () => {
       cancelled = true;
+      activeController?.abort();
       clearInterval(interval);
     };
   }, [jobId, router]);
@@ -226,17 +241,25 @@ function OrchestratorJobContent({ jobId }: { jobId: string }) {
   // Poll live events with Strict Mode cancelled flag and deduplication
   useEffect(() => {
     let cancelled = false;
+    let inFlight = false;
+    let activeController: AbortController | null = null;
     lastTimestampRef.current = null;
 
     const eventKey = (evt: EventLog) =>
       evt._id || `${evt.timestamp}|${evt.source}|${evt.level}|${evt.message}`;
 
     const fetchEvents = async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
+      activeController = new AbortController();
       try {
         const url = lastTimestampRef.current
           ? `/api/v1/jobs/${jobId}/events?after=${encodeURIComponent(lastTimestampRef.current)}`
           : `/api/v1/jobs/${jobId}/events`;
-        const res = await apiFetch(url, { jobId });
+        const res = await apiFetch(url, {
+          jobId,
+          signal: activeController.signal,
+        });
         if (!res.ok || cancelled) return;
         const data = (await res.json()) as { events?: EventLog[] };
         if (cancelled) return;
@@ -256,6 +279,9 @@ function OrchestratorJobContent({ jobId }: { jobId: string }) {
         }
       } catch {
         /* retry next interval */
+      } finally {
+        inFlight = false;
+        activeController = null;
       }
     };
 
@@ -263,6 +289,7 @@ function OrchestratorJobContent({ jobId }: { jobId: string }) {
     const interval = setInterval(fetchEvents, 2000);
     return () => {
       cancelled = true;
+      activeController?.abort();
       clearInterval(interval);
     };
   }, [jobId]);
@@ -297,9 +324,13 @@ function OrchestratorJobContent({ jobId }: { jobId: string }) {
     }
 
     let cancelled = false;
+    const controller = new AbortController();
     (async () => {
       try {
-        const res = await apiFetch(`/api/v1/jobs/${jobId}/preview`, { jobId });
+        const res = await apiFetch(`/api/v1/jobs/${jobId}/preview`, {
+          jobId,
+          signal: controller.signal,
+        });
         if (cancelled) return;
         if (res.status === 401 || res.status === 403) {
           setPreviewNeedsAuth(true);
@@ -326,6 +357,7 @@ function OrchestratorJobContent({ jobId }: { jobId: string }) {
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [jobId, jobIsCompleted, isTextJob, hasInlineSamples, previewStatus]);
 
@@ -417,6 +449,33 @@ function OrchestratorJobContent({ jobId }: { jobId: string }) {
     setTimeout(() => setCopiedLogs(false), 2000);
   };
 
+  const handleDownload = async (kind: "zip" | "report") => {
+    if (downloadingType) return;
+    setDownloadingType(kind);
+    setDownloadError(null);
+    try {
+      if (kind === "zip") {
+        await downloadArtifact(
+          `/api/v1/jobs/${jobId}/download`,
+          `${jobId}_final_deliverable.zip`,
+          jobId
+        );
+      } else {
+        await downloadArtifact(
+          `/api/v1/jobs/${jobId}/report.json`,
+          `${jobId}_execution_report.json`,
+          jobId
+        );
+      }
+    } catch (err) {
+      setDownloadError(
+        err instanceof Error ? err.message : "Failed to download artifact."
+      );
+    } finally {
+      setDownloadingType(null);
+    }
+  };
+
   if (!job) {
     return (
       <div className="h-64 flex flex-col items-center justify-center gap-3">
@@ -428,9 +487,6 @@ function OrchestratorJobContent({ jobId }: { jobId: string }) {
     );
   }
 
-  // Recompute download URLs during render so hasJobToken updates ?access_token=... immediately
-  const downloadZipUrl = buildDownloadUrl(jobId, "download");
-  const downloadReportUrl = buildDownloadUrl(jobId, "report.json");
   const showUnlockPrompt = Boolean(job.requires_password && (!hasJobToken || previewNeedsAuth));
   const downloadsLocked = Boolean(job.requires_password && !hasJobToken);
 
@@ -583,7 +639,11 @@ function OrchestratorJobContent({ jobId }: { jobId: string }) {
                         : "w-1.5 h-1.5 rounded-full bg-current opacity-60"
                   }
                 />
-                <span>{String(job.status || "unknown").toUpperCase()}</span>
+                <span>
+                  {job.status === "stitching"
+                    ? "STITCHING DELIVERABLES..."
+                    : String(job.status || "unknown").toUpperCase()}
+                </span>
               </span>
               {job.requires_password && (
                 <span className="ide-chip text-[10px] border-primary/30 text-primary">
@@ -620,21 +680,32 @@ function OrchestratorJobContent({ jobId }: { jobId: string }) {
                 </button>
               ) : (
                 <>
-                  <a
-                    href={downloadReportUrl}
-                    download={`${jobId}_execution_report.json`}
-                    className="btn-interactive px-3 py-2 bg-surface border border-border-base hover:border-primary text-foreground text-xs micro-label font-bold rounded-[8px] inline-flex items-center gap-1.5 shadow-sm"
+                  <button
+                    type="button"
+                    disabled={downloadingType !== null}
+                    onClick={() => void handleDownload("report")}
+                    className="btn-interactive px-3 py-2 bg-surface border border-border-base hover:border-primary text-foreground text-xs micro-label font-bold rounded-[8px] inline-flex items-center gap-1.5 shadow-sm disabled:opacity-50 cursor-pointer"
                   >
                     <FileTextIcon className="text-[14px]" />
-                    <span>Download JSON</span>
-                  </a>
-                  <a
-                    href={downloadZipUrl}
-                    className="btn-interactive px-3.5 py-2 bg-primary text-on-primary text-xs micro-label font-bold rounded-[8px] inline-flex items-center gap-1.5 shadow-sm"
+                    <span>
+                      {downloadingType === "report"
+                        ? "Downloading..."
+                        : "Execution Report (JSON)"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={downloadingType !== null}
+                    onClick={() => void handleDownload("zip")}
+                    className="btn-interactive px-3.5 py-2 bg-primary text-on-primary text-xs micro-label font-bold rounded-[8px] inline-flex items-center gap-1.5 shadow-sm disabled:opacity-50 cursor-pointer"
                   >
                     <DownloadIcon className="text-[14px]" />
-                    <span>Download ZIP</span>
-                  </a>
+                    <span>
+                      {downloadingType === "zip"
+                        ? "Downloading..."
+                        : "Download Master Archive"}
+                    </span>
+                  </button>
                 </>
               ))}
 
@@ -670,11 +741,13 @@ function OrchestratorJobContent({ jobId }: { jobId: string }) {
                 className={`h-full transition-all duration-500 rounded-full ${
                   job.status === "processing"
                     ? "bg-success-emerald"
-                    : job.status === "completed"
-                      ? "bg-primary"
-                      : job.status === "failed"
-                        ? "bg-error-crimson"
-                        : "bg-primary/50"
+                    : job.status === "stitching"
+                      ? "bg-accent-indigo animate-pulse"
+                      : job.status === "completed"
+                        ? "bg-primary"
+                        : job.status === "failed"
+                          ? "bg-error-crimson"
+                          : "bg-primary/50"
                 }`}
                 style={{ width: `${progressPct}%` }}
               />
@@ -720,6 +793,22 @@ function OrchestratorJobContent({ jobId }: { jobId: string }) {
           <div className="p-2.5 bg-error-crimson/10 border border-error-crimson/30 rounded-[8px] text-xs font-mono text-error-crimson flex items-center gap-2">
             <AlertCircleIcon className="text-[15px] shrink-0" />
             <span>{jobPollError}</span>
+          </div>
+        )}
+        {downloadError && (
+          <div className="p-2.5 bg-error-crimson/10 border border-error-crimson/30 rounded-[8px] text-xs font-mono text-error-crimson flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertCircleIcon className="text-[15px] shrink-0" />
+              <span>{downloadError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDownloadError(null)}
+              className="text-error-crimson hover:opacity-80 cursor-pointer"
+              aria-label="Dismiss download error"
+            >
+              <XIcon className="text-[14px]" />
+            </button>
           </div>
         )}
 
@@ -1756,21 +1845,32 @@ function OrchestratorJobContent({ jobId }: { jobId: string }) {
                 </div>
               ) : (
                 <>
-                  <a
-                    href={downloadZipUrl}
-                    className="btn-interactive px-4 py-2 bg-primary text-on-primary text-xs micro-label font-bold rounded-[8px] inline-flex items-center gap-2 shadow-sm"
+                  <button
+                    type="button"
+                    disabled={downloadingType !== null}
+                    onClick={() => void handleDownload("zip")}
+                    className="btn-interactive px-4 py-2 bg-primary text-on-primary text-xs micro-label font-bold rounded-[8px] inline-flex items-center gap-2 shadow-sm disabled:opacity-50 cursor-pointer"
                   >
                     <DownloadIcon className="text-[15px]" />
-                    <span>Download Output ZIP</span>
-                  </a>
-                  <a
-                    href={downloadReportUrl}
-                    download={`${jobId}_execution_report.json`}
-                    className="btn-interactive px-4 py-2 bg-surface border border-border-base hover:border-primary text-foreground text-xs micro-label font-bold rounded-[8px] inline-flex items-center gap-2 shadow-sm"
+                    <span>
+                      {downloadingType === "zip"
+                        ? "Downloading..."
+                        : "Master Results ZIP"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={downloadingType !== null}
+                    onClick={() => void handleDownload("report")}
+                    className="btn-interactive px-4 py-2 bg-surface border border-border-base hover:border-primary text-foreground text-xs micro-label font-bold rounded-[8px] inline-flex items-center gap-2 shadow-sm disabled:opacity-50 cursor-pointer"
                   >
                     <FileTextIcon className="text-[15px]" />
-                    <span>Download Execution JSON</span>
-                  </a>
+                    <span>
+                      {downloadingType === "report"
+                        ? "Downloading..."
+                        : "Execution Report (JSON)"}
+                    </span>
+                  </button>
                 </>
               )}
             </div>

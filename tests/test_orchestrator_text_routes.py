@@ -17,6 +17,8 @@ sys.path.insert(0, os.path.join(BASE_DIR, "orchestrator"))
 import api.routes as routes_mod
 import core.text_splitter as text_splitter_mod
 from api.routes import _normalize_job_type, router as api_router
+from core.config import reset_settings_cache
+from core.security import create_user_jwt
 
 
 class _FakeCursor:
@@ -161,6 +163,10 @@ class _FakeRabbitMQ:
 
 @pytest.fixture
 def route_client(monkeypatch):
+    monkeypatch.setenv("DAEMON_ENV", "development")
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-text-routes-jwt-secret-at-least-32-chars")
+    reset_settings_cache()
+
     fake_db = _FakeDBWrapper()
     fake_storage = _FakeStorage()
     fake_rmq = _FakeRabbitMQ()
@@ -170,10 +176,14 @@ def route_client(monkeypatch):
     monkeypatch.setattr(routes_mod, "rabbitmq_client", fake_rmq)
     monkeypatch.setattr(text_splitter_mod, "storage", fake_storage)
 
+    token, _ = create_user_jwt({"user_id": "usr-text-route", "email": "text@example.com"})
     test_app = FastAPI()
     test_app.include_router(api_router)
-    client = TestClient(test_app)
-    return client, fake_db, fake_storage, fake_rmq
+    client = TestClient(test_app, headers={"Authorization": f"Bearer {token}"})
+    try:
+        yield client, fake_db, fake_storage, fake_rmq
+    finally:
+        reset_settings_cache()
 
 
 def test_normalize_job_type_aliases():
@@ -308,12 +318,14 @@ def test_jobs_list_projection_preview_and_download_routes(route_client):
         },
     })
 
-    # GET /api/v1/jobs must exclude preview_samples and audit_summary.preview_samples
+    # GET /api/v1/jobs must exclude preview_samples, audit_summary.preview_samples, chunk_manifests, and chunk_details
     list_resp = client.get("/api/v1/jobs")
     assert list_resp.status_code == 200
     assert fake_db.db.jobs.last_find_projection == {
         "preview_samples": 0,
         "audit_summary.preview_samples": 0,
+        "chunk_manifests": 0,
+        "chunk_details": 0,
     }
     listed_job = list_resp.json()["jobs"][0]
     assert "preview_samples" not in listed_job

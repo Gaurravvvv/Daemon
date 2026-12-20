@@ -23,7 +23,9 @@ import core.aggregator as agg_mod
 import core.fedavg as fedavg_mod
 import core.training_splitter as training_splitter_mod
 from api.routes import router as api_router
+from core.config import reset_settings_cache
 from core.nn_presets import build_preset_model
+from core.security import create_user_jwt
 from core.training_splitter import STARTER_MODEL_PY
 from models.schemas import TaskCompleteRequest
 
@@ -177,7 +179,11 @@ class _FakeRabbitMQ:
 
 
 @pytest.fixture
-def training_route_env():
+def training_route_env(monkeypatch):
+    monkeypatch.setenv("DAEMON_ENV", "development")
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-train-routes-jwt-secret-at-least-32-chars")
+    reset_settings_cache()
+
     fake_db = _FakeDBWrapper()
     fake_storage = _FakeStorage()
     fake_rmq = _FakeRabbitMQ()
@@ -199,9 +205,10 @@ def training_route_env():
         agg_mod.db = fake_db
         agg_mod.storage = fake_storage
 
+        token, _ = create_user_jwt({"user_id": "usr-train-route", "email": "train@example.com"})
         test_app = FastAPI()
         test_app.include_router(api_router)
-        client = TestClient(test_app)
+        client = TestClient(test_app, headers={"Authorization": f"Bearer {token}"})
         yield client, fake_db, fake_storage, fake_rmq
     finally:
         routes_mod.db = orig_routes_db
@@ -211,6 +218,7 @@ def training_route_env():
         fedavg_mod.storage = orig_fedavg_storage
         agg_mod.db = orig_agg_db
         agg_mod.storage = orig_agg_storage
+        reset_settings_cache()
 
 
 def _make_sample_csv(num_rows: int = 20) -> bytes:
@@ -303,12 +311,12 @@ def test_upload_preserves_model_training_on_csv_and_jsonl(training_route_env):
     assert len(fake_rmq.published) == 2
 
 
-def test_custom_model_requires_private_pool_or_password(training_route_env):
+def test_custom_model_requires_private_pool_and_password(training_route_env):
     client, fake_db, fake_storage, _ = training_route_env
     starter_bytes = STARTER_MODEL_PY.encode("utf-8")
 
-    # Anonymous public_pool without password must return HTTP 403 before staging anything
-    denied = client.post(
+    # 1. public_pool without password -> 403
+    denied_public = client.post(
         "/api/v1/jobs/upload_and_submit",
         data={
             "job_name": "Denied Custom Job",
@@ -323,35 +331,13 @@ def test_custom_model_requires_private_pool_or_password(training_route_env):
             ("model_file", ("model.py", starter_bytes, "text/x-python")),
         ],
     )
-    assert denied.status_code == 403
-    assert len(fake_storage.objects) == 0
-    assert len(fake_db.db.jobs.docs) == 0
+    assert denied_public.status_code == 403
 
-    # Private pool succeeds
-    priv_resp = client.post(
+    # 2. public_pool even with password -> 403
+    denied_public_pw = client.post(
         "/api/v1/jobs/upload_and_submit",
         data={
-            "job_name": "Private Pool Custom Job",
-            "job_type": "model_training",
-            "pool_id": "private_cluster_01",
-            "split_count": "2",
-            "compute_mode": "gpu_only",
-            "rules_json": json.dumps({"training_mode": "custom", "rounds": 2}),
-        },
-        files=[
-            ("file", ("train.csv", _make_sample_csv(20), "text/csv")),
-            ("model_file", ("model.py", starter_bytes, "text/x-python")),
-        ],
-    )
-    assert priv_resp.status_code == 202
-    priv_id = priv_resp.json()["job_id"]
-    assert f"{priv_id}/code/model.py" in fake_storage.objects
-
-    # public_pool with access password also succeeds
-    pw_resp = client.post(
-        "/api/v1/jobs/upload_and_submit",
-        data={
-            "job_name": "Password Guarded Custom Job",
+            "job_name": "Denied Public Password Custom Job",
             "job_type": "model_training",
             "pool_id": "public_pool",
             "password": "team-secret-password",
@@ -364,7 +350,48 @@ def test_custom_model_requires_private_pool_or_password(training_route_env):
             ("model_file", ("model.py", starter_bytes, "text/x-python")),
         ],
     )
-    assert pw_resp.status_code == 202
+    assert denied_public_pw.status_code == 403
+
+    # 3. private_cluster_01 without password -> 403
+    denied_no_pw = client.post(
+        "/api/v1/jobs/upload_and_submit",
+        data={
+            "job_name": "Denied Private No-Password Custom Job",
+            "job_type": "model_training",
+            "pool_id": "private_cluster_01",
+            "split_count": "2",
+            "compute_mode": "gpu_only",
+            "rules_json": json.dumps({"training_mode": "custom", "rounds": 2}),
+        },
+        files=[
+            ("file", ("train.csv", _make_sample_csv(20), "text/csv")),
+            ("model_file", ("model.py", starter_bytes, "text/x-python")),
+        ],
+    )
+    assert denied_no_pw.status_code == 403
+    assert len(fake_storage.objects) == 0
+    assert len(fake_db.db.jobs.docs) == 0
+
+    # 4. Private pool + non-empty password succeeds
+    priv_resp = client.post(
+        "/api/v1/jobs/upload_and_submit",
+        data={
+            "job_name": "Private Pool Custom Job",
+            "job_type": "model_training",
+            "pool_id": "private_cluster_01",
+            "password": "team-secret-password",
+            "split_count": "2",
+            "compute_mode": "gpu_only",
+            "rules_json": json.dumps({"training_mode": "custom", "rounds": 2}),
+        },
+        files=[
+            ("file", ("train.csv", _make_sample_csv(20), "text/csv")),
+            ("model_file", ("model.py", starter_bytes, "text/x-python")),
+        ],
+    )
+    assert priv_resp.status_code == 202
+    priv_id = priv_resp.json()["job_id"]
+    assert f"{priv_id}/code/model.py" in fake_storage.objects
 
 
 def test_custom_model_rejects_unsafe_ast(training_route_env):
@@ -383,6 +410,7 @@ def test_custom_model_rejects_unsafe_ast(training_route_env):
             "job_name": "Unsafe AST Job",
             "job_type": "model_training",
             "pool_id": "private_cluster_01",
+            "password": "team-secret-password",
             "split_count": "2",
             "rules_json": json.dumps({"training_mode": "custom", "rounds": 2}),
         },

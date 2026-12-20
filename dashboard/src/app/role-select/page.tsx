@@ -142,7 +142,24 @@ function RoleSelectInner({
               <button
                 type="button"
                 onClick={() => {
-                  window.location.href = apiUrl("/api/v1/auth/google/login");
+                  try {
+                    if (intendedRole) {
+                      window.sessionStorage.setItem(
+                        "daemon_oauth_redirect",
+                        redirectTarget
+                      );
+                    } else {
+                      window.sessionStorage.removeItem("daemon_oauth_redirect");
+                    }
+                  } catch {
+                    /* ignore sessionStorage restrictions */
+                  }
+                  const roleQuery = intendedRole
+                    ? `?role=${encodeURIComponent(intendedRole)}`
+                    : "";
+                  window.location.href = apiUrl(
+                    `/api/v1/auth/google/login${roleQuery}`
+                  );
                 }}
                 className="w-full h-9 rounded-[8px] border border-border-base bg-surface hover:border-border-hover text-xs font-medium text-foreground flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >

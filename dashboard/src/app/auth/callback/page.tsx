@@ -67,12 +67,40 @@ function GoogleCallbackInner() {
           return;
         }
 
-        const resolvedRole: StudioRole =
+        let savedRedirect: string | null = null;
+        try {
+          savedRedirect = window.sessionStorage.getItem("daemon_oauth_redirect");
+          window.sessionStorage.removeItem("daemon_oauth_redirect");
+        } catch {
+          savedRedirect = null;
+        }
+
+        const isSafeRedirect = Boolean(
+          savedRedirect &&
+            !savedRedirect.startsWith("//") &&
+            (savedRedirect.startsWith("/orchestrator") ||
+              savedRedirect.startsWith("/worker") ||
+              savedRedirect.startsWith("/profile"))
+        );
+
+        let resolvedRole: StudioRole =
           roleParam === "worker" || body.role === "worker"
             ? "worker"
             : "orchestrator";
+        if (isSafeRedirect && savedRedirect?.startsWith("/worker")) {
+          resolvedRole = "worker";
+        } else if (isSafeRedirect && savedRedirect?.startsWith("/orchestrator")) {
+          resolvedRole = "orchestrator";
+        }
+
         setAuthSession(body.access_token, body.user, resolvedRole);
-        router.replace(resolvedRole === "worker" ? "/worker" : "/orchestrator");
+        router.replace(
+          isSafeRedirect && savedRedirect
+            ? savedRedirect
+            : resolvedRole === "worker"
+              ? "/worker"
+              : "/orchestrator"
+        );
       } catch {
         if (!cancelled) {
           setErrorMessage("Network error completing Google sign-in.");

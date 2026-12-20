@@ -113,7 +113,7 @@ export function StudioHeader({
     clearAuthSession();
     closeMenu();
     if (isConsoleRoute) {
-      router.push("/");
+      router.replace("/login");
     }
   };
 
@@ -185,7 +185,9 @@ export function StudioHeader({
             <span className="ide-chip text-primary border-primary/30 truncate">
               {isOrchestratorRoute
                 ? "Orchestrator Master Plane"
-                : "Volunteer Worker Pool"}
+                : isProfileRoute
+                  ? "Account Studio"
+                  : "Volunteer Worker Pool"}
             </span>
           </div>
         )}
@@ -406,6 +408,13 @@ export function StudioHeader({
                         type="button"
                         onClick={() => {
                           closeMenu();
+                          try {
+                            window.sessionStorage.removeItem(
+                              "daemon_oauth_redirect"
+                            );
+                          } catch {
+                            /* ignore storage restrictions */
+                          }
                           window.location.href = apiUrl(
                             "/api/v1/auth/google/login"
                           );

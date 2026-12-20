@@ -9,6 +9,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse
 import httpx
+from pymongo.errors import DuplicateKeyError
 
 from core.config import get_settings
 from core.rate_limit import rate_limit
@@ -89,6 +90,8 @@ async def signup(req: SignupRequest):
 
     settings = get_settings()
     otp_code = f"{secrets.randbelow(1_000_000):06d}"
+    otp_key = f"{_OTP_KEY_PREFIX}{email}"
+    cooldown_key = f"{_OTP_COOLDOWN_PREFIX}{email}"
     pending_payload = {
         "first_name": req.first_name,
         "last_name": req.last_name,
@@ -96,19 +99,25 @@ async def signup(req: SignupRequest):
         "password_hash": hash_password(req.password),
         "default_role": req.default_role,
         "otp_hash": hash_otp(email, otp_code),
-        "attempts": 0,
+        "expires_at": int(time.time()) + settings.otp_ttl_seconds,
     }
 
-    delivery = await send_otp_email(email, req.first_name, otp_code)
     redis_manager.set_json_ephemeral(
-        f"{_OTP_KEY_PREFIX}{email}",
-        pending_payload,
-        settings.otp_ttl_seconds,
-    )
-    redis_manager.set_json_ephemeral(
-        f"{_OTP_COOLDOWN_PREFIX}{email}",
+        cooldown_key,
         {"until": int(time.time()) + _OTP_RESEND_COOLDOWN_S},
         _OTP_RESEND_COOLDOWN_S,
+    )
+    try:
+        delivery = await send_otp_email(email, req.first_name, otp_code)
+    except Exception:
+        redis_manager.delete_ephemeral(cooldown_key)
+        raise
+
+    redis_manager.reset_rate_limits(f"{otp_key}:attempts")
+    redis_manager.set_json_ephemeral(
+        otp_key,
+        pending_payload,
+        settings.otp_ttl_seconds,
     )
 
     return {
@@ -126,24 +135,29 @@ async def verify_otp(req: VerifyOtpRequest):
     """Verify the 6-digit email OTP, activate the user in MongoDB, and issue a JWT."""
     email = _normalize_email(req.email)
     otp_key = f"{_OTP_KEY_PREFIX}{email}"
+    attempts_key = f"{otp_key}:attempts"
     pending = redis_manager.get_json_ephemeral(otp_key)
-    if not pending:
+    if not pending or (pending.get("expires_at") and int(time.time()) >= int(pending["expires_at"])):
+        if pending:
+            redis_manager.delete_ephemeral(otp_key)
+            redis_manager.reset_rate_limits(attempts_key)
         raise HTTPException(
             status_code=400,
             detail="Verification code expired or not found. Please request a new code.",
         )
 
-    attempts = int(pending.get("attempts", 0))
     if not verify_otp_hash(email, req.otp, pending.get("otp_hash")):
-        attempts += 1
+        attempts, _ = redis_manager.increment_rate_limit(
+            attempts_key,
+            get_settings().otp_ttl_seconds,
+        )
         if attempts >= _MAX_OTP_ATTEMPTS:
             redis_manager.delete_ephemeral(otp_key)
+            redis_manager.reset_rate_limits(attempts_key)
             raise HTTPException(
                 status_code=400,
                 detail="Too many incorrect codes. Please sign up again to get a fresh verification code.",
             )
-        pending["attempts"] = attempts
-        redis_manager.set_json_ephemeral(otp_key, pending, get_settings().otp_ttl_seconds)
         remaining = _MAX_OTP_ATTEMPTS - attempts
         raise HTTPException(
             status_code=400,
@@ -151,6 +165,7 @@ async def verify_otp(req: VerifyOtpRequest):
         )
 
     redis_manager.delete_ephemeral(otp_key)
+    redis_manager.reset_rate_limits(attempts_key)
     redis_manager.delete_ephemeral(f"{_OTP_COOLDOWN_PREFIX}{email}")
 
     existing = await db.db.users.find_one({"email": email})
@@ -173,7 +188,13 @@ async def verify_otp(req: VerifyOtpRequest):
         "created_at": now_iso,
         "updated_at": now_iso,
     }
-    await db.db.users.insert_one(user_doc)
+    try:
+        await db.db.users.insert_one(user_doc)
+    except DuplicateKeyError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Account already exists. Please sign in.",
+        ) from exc
 
     token, expires_in = create_user_jwt(user_doc)
     return {
@@ -206,16 +227,23 @@ async def resend_otp(req: ResendOtpRequest):
 
     settings = get_settings()
     otp_code = f"{secrets.randbelow(1_000_000):06d}"
+    cooldown_key = f"{_OTP_COOLDOWN_PREFIX}{email}"
     pending["otp_hash"] = hash_otp(email, otp_code)
-    pending["attempts"] = 0
+    pending["expires_at"] = int(time.time()) + settings.otp_ttl_seconds
 
-    delivery = await send_otp_email(email, pending.get("first_name", ""), otp_code)
-    redis_manager.set_json_ephemeral(otp_key, pending, settings.otp_ttl_seconds)
     redis_manager.set_json_ephemeral(
-        f"{_OTP_COOLDOWN_PREFIX}{email}",
+        cooldown_key,
         {"until": int(time.time()) + _OTP_RESEND_COOLDOWN_S},
         _OTP_RESEND_COOLDOWN_S,
     )
+    try:
+        delivery = await send_otp_email(email, pending.get("first_name", ""), otp_code)
+    except Exception:
+        redis_manager.delete_ephemeral(cooldown_key)
+        raise
+
+    redis_manager.reset_rate_limits(f"{otp_key}:attempts")
+    redis_manager.set_json_ephemeral(otp_key, pending, settings.otp_ttl_seconds)
     return {
         "status": "resent",
         "masked_email": _mask_email(email),
@@ -269,9 +297,9 @@ async def google_login(
                 status_code=503,
                 detail="Google OAuth is not configured on the server.",
             )
-        fe_base = settings.effective_frontend_url or "http://localhost:5555"
+        fe_base = (settings.effective_frontend_url or "").rstrip("/") or "http://localhost:5555"
         return RedirectResponse(
-            f"{fe_base}/login?error={urlencode({'msg': 'Google OAuth is not configured on this server.'})[4:]}"
+            f"{fe_base}/login?{urlencode({'error': 'Google OAuth is not configured on this server.'})}"
         )
 
     clean_role = "worker" if redirect_role == "worker" else "orchestrator"
@@ -533,27 +561,34 @@ async def forgot_password(req: ForgotPasswordRequest):
 
     if user_doc:
         otp_code = f"{secrets.randbelow(1_000_000):06d}"
+        reset_key = f"{_RESET_KEY_PREFIX}{email}"
+        cooldown_key = f"{_RESET_COOLDOWN_PREFIX}{email}"
         reset_payload = {
             "user_id": user_doc["user_id"],
             "email": email,
             "otp_hash": hash_otp(email, otp_code),
-            "attempts": 0,
+            "expires_at": int(time.time()) + settings.otp_ttl_seconds,
         }
-        delivery = await send_otp_email(
-            email,
-            str(user_doc.get("first_name") or ""),
-            otp_code,
-            purpose="reset",
-        )
         redis_manager.set_json_ephemeral(
-            f"{_RESET_KEY_PREFIX}{email}",
-            reset_payload,
-            settings.otp_ttl_seconds,
-        )
-        redis_manager.set_json_ephemeral(
-            f"{_RESET_COOLDOWN_PREFIX}{email}",
+            cooldown_key,
             {"until": int(time.time()) + _OTP_RESEND_COOLDOWN_S},
             _OTP_RESEND_COOLDOWN_S,
+        )
+        try:
+            delivery = await send_otp_email(
+                email,
+                str(user_doc.get("first_name") or ""),
+                otp_code,
+                purpose="reset",
+            )
+        except Exception:
+            redis_manager.delete_ephemeral(cooldown_key)
+            raise
+        redis_manager.reset_rate_limits(f"{reset_key}:attempts")
+        redis_manager.set_json_ephemeral(
+            reset_key,
+            reset_payload,
+            settings.otp_ttl_seconds,
         )
 
     return {
@@ -574,24 +609,29 @@ async def reset_password(req: ResetPasswordRequest):
 
     email = _normalize_email(req.email)
     reset_key = f"{_RESET_KEY_PREFIX}{email}"
+    attempts_key = f"{reset_key}:attempts"
     pending = redis_manager.get_json_ephemeral(reset_key)
-    if not pending:
+    if not pending or (pending.get("expires_at") and int(time.time()) >= int(pending["expires_at"])):
+        if pending:
+            redis_manager.delete_ephemeral(reset_key)
+            redis_manager.reset_rate_limits(attempts_key)
         raise HTTPException(
             status_code=400,
             detail="Reset code expired or not found. Please request a new code.",
         )
 
-    attempts = int(pending.get("attempts", 0))
     if not verify_otp_hash(email, req.otp, pending.get("otp_hash")):
-        attempts += 1
+        attempts, _ = redis_manager.increment_rate_limit(
+            attempts_key,
+            get_settings().otp_ttl_seconds,
+        )
         if attempts >= _MAX_OTP_ATTEMPTS:
             redis_manager.delete_ephemeral(reset_key)
+            redis_manager.reset_rate_limits(attempts_key)
             raise HTTPException(
                 status_code=400,
                 detail="Too many incorrect codes. Please request a fresh password reset code.",
             )
-        pending["attempts"] = attempts
-        redis_manager.set_json_ephemeral(reset_key, pending, get_settings().otp_ttl_seconds)
         remaining = _MAX_OTP_ATTEMPTS - attempts
         raise HTTPException(
             status_code=400,
@@ -599,6 +639,7 @@ async def reset_password(req: ResetPasswordRequest):
         )
 
     redis_manager.delete_ephemeral(reset_key)
+    redis_manager.reset_rate_limits(attempts_key)
     redis_manager.delete_ephemeral(f"{_RESET_COOLDOWN_PREFIX}{email}")
 
     user_doc = await db.db.users.find_one({"email": email})

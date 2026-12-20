@@ -79,12 +79,18 @@ def _send_smtp_sync(
         subtype="html",
     )
 
-    with smtplib.SMTP(host, port, timeout=12) as server:
-        server.ehlo()
-        server.starttls()
-        server.ehlo()
-        server.login(user, password)
-        server.send_message(msg)
+    if port == 465:
+        with smtplib.SMTP_SSL(host, port, timeout=12) as server:
+            server.ehlo()
+            server.login(user, password)
+            server.send_message(msg)
+    else:
+        with smtplib.SMTP(host, port, timeout=12) as server:
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+            server.login(user, password)
+            server.send_message(msg)
 
 
 async def send_otp_email(
@@ -99,14 +105,14 @@ async def send_otp_email(
     user = (settings.smtp_user or "").strip()
     password = (settings.smtp_password or "").strip()
     from_email = (settings.smtp_from_email or user).strip()
-    ttl_minutes = max(1, int(settings.otp_ttl_seconds) // 60)
+    ttl_minutes = max(1, settings.otp_ttl_seconds // 60)
 
     if host and user and password and from_email:
         try:
             await asyncio.to_thread(
                 _send_smtp_sync,
                 host,
-                int(settings.smtp_port),
+                settings.smtp_port,
                 user,
                 password,
                 from_email,

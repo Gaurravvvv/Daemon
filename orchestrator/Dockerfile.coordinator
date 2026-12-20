@@ -13,7 +13,7 @@ RUN groupadd -g 10001 daemon && \
 RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch>=2.5.1,<3.0.0"
 
 COPY requirements-api.txt requirements-coordinator.txt ./
-RUN pip install --no-cache-dir -r requirements-api.txt
+RUN pip install --no-cache-dir -r requirements-coordinator.txt
 
 COPY --chown=daemon:daemon . .
 

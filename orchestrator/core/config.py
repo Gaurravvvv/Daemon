@@ -38,7 +38,10 @@ class Settings(BaseSettings):
     coordinator_queue: str = Field(default="daemon.coordinator.tasks", alias="COORDINATOR_QUEUE")
     coordinator_async_dispatch: Optional[bool] = Field(default=None, alias="COORDINATOR_ASYNC_DISPATCH")
     coordinator_poll_interval_seconds: int = Field(default=4, alias="COORDINATOR_POLL_INTERVAL_SECONDS")
+    coordinator_idle_poll_seconds: int = Field(default=30, alias="COORDINATOR_IDLE_POLL_SECONDS")
     coordinator_port: int = Field(default=8001, alias="COORDINATOR_PORT")
+    worker_public_rabbitmq_url: Optional[str] = Field(default=None, alias="WORKER_PUBLIC_RABBITMQ_URL")
+    expose_worker_command_token: bool = Field(default=True, alias="EXPOSE_WORKER_COMMAND_TOKEN")
     cors_origins_raw: Optional[str] = Field(default=None, alias="CORS_ORIGINS")
     api_auth_token: Optional[str] = Field(default=None, alias="API_AUTH_TOKEN")
     worker_auth_token: Optional[str] = Field(default=None, alias="WORKER_AUTH_TOKEN")
@@ -59,7 +62,7 @@ class Settings(BaseSettings):
     rate_limit_window_seconds: int = Field(default=60, alias="RATE_LIMIT_WINDOW_SECONDS")
     trust_proxy_headers: bool = Field(default=False, alias="TRUST_PROXY_HEADERS")
     docs_enabled: Optional[bool] = Field(default=None, alias="DOCS_ENABLED")
-    max_upload_size_bytes: int = Field(default=2 * 1024 * 1024 * 1024, alias="MAX_UPLOAD_SIZE_BYTES")
+    max_upload_size_bytes: Optional[int] = Field(default=None, alias="MAX_UPLOAD_SIZE_BYTES")
     presigned_url_ttl_seconds: int = Field(default=3600, alias="PRESIGNED_URL_TTL_SECONDS")
     event_ttl_seconds: int = Field(default=604800, alias="EVENT_TTL_SECONDS")
     max_chunk_retries: int = Field(default=3, alias="MAX_CHUNK_RETRIES")
@@ -74,7 +77,7 @@ class Settings(BaseSettings):
             return cleaned or "development"
         return value
 
-    @field_validator("docs_enabled", "coordinator_async_dispatch", mode="before")
+    @field_validator("docs_enabled", "coordinator_async_dispatch", "max_upload_size_bytes", mode="before")
     @classmethod
     def _normalize_optional_bool(cls, value: object) -> object:
         if isinstance(value, str) and value.strip() == "":
@@ -167,7 +170,7 @@ class Settings(BaseSettings):
     @property
     def effective_coordinator_async(self) -> bool:
         if self.coordinator_async_dispatch is not None:
-            return bool(self.coordinator_async_dispatch)
+            return self.coordinator_async_dispatch
         return self.orchestrator_role == "api"
 
     @property
@@ -192,6 +195,17 @@ class Settings(BaseSettings):
         if raw:
             return raw
         return "" if self.is_production else "http://localhost:5555"
+
+    @property
+    def effective_max_upload_size_bytes(self) -> int:
+        """Return Render-safe 250 MB upload cap in production unless explicitly overridden."""
+        if self.max_upload_size_bytes is not None:
+            val = self.max_upload_size_bytes
+            if val > 0:
+                return val
+        if self.is_production:
+            return 250 * 1024 * 1024
+        return 2 * 1024 * 1024 * 1024
 
     @property
     def effective_google_redirect_uri(self) -> str:
@@ -254,12 +268,24 @@ def validate_production_settings(settings: Optional[Settings] = None) -> List[st
         errors.append("MINIO_URL must be set")
 
     api_token = (active.api_auth_token or "").strip()
-    if len(api_token) < 16:
+    if len(api_token) < 16 or "CHANGE_ME" in api_token.upper():
         errors.append("API_AUTH_TOKEN must be set and at least 16 characters")
 
     worker_token = (active.worker_auth_token or "").strip()
-    if len(worker_token) < 16:
+    if len(worker_token) < 16 or "CHANGE_ME" in worker_token.upper():
         errors.append("WORKER_AUTH_TOKEN must be set and at least 16 characters")
+
+    jwt_secret = (active.jwt_secret_key or "").strip()
+    if len(jwt_secret) < 32 or "CHANGE_ME" in jwt_secret.upper():
+        errors.append("JWT_SECRET_KEY must be set to a non-placeholder secret of at least 32 characters")
+
+    job_token_secret = (active.job_token_secret or "").strip()
+    if len(job_token_secret) < 32 or "CHANGE_ME" in job_token_secret.upper():
+        errors.append("JOB_TOKEN_SECRET must be set to a non-placeholder secret of at least 32 characters")
+
+    frontend_url = (active.effective_frontend_url or "").strip()
+    if not frontend_url or "localhost" in frontend_url.lower() or "127.0.0.1" in frontend_url:
+        errors.append("FRONTEND_URL must be set to a non-localhost production origin")
 
     cors_origins = active.effective_cors_origins
     if not cors_origins or "*" in cors_origins:

@@ -1,3 +1,6 @@
+# GPU training & image worker base dependencies.
+# PyTorch/TorchVision CUDA wheels are installed explicitly in worker/Dockerfile.train:
+#   pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu124 torch==2.5.1 torchvision==0.20.1
 pika==1.4.2
 boto3==1.43.55
 requests==2.34.2

@@ -1,3 +1,4 @@
+import asyncio
 from typing import Any, Literal
 
 from fastapi import Depends, HTTPException, Request, Response
@@ -10,13 +11,13 @@ RateLimitKeyMode = Literal["ip", "user_or_ip", "worker_or_ip"]
 
 
 def _extract_client_ip(request: Request) -> str:
-    """Resolve client IP, trusting proxy headers only when configured."""
+    """Resolve client IP from the rightmost untrusted proxy hop when trust_proxy_headers is enabled."""
     if get_settings().trust_proxy_headers:
         xff = request.headers.get("X-Forwarded-For")
         if xff:
-            first_hop = xff.split(",", 1)[0].strip()
-            if first_hop:
-                return first_hop
+            hops = [h.strip() for h in xff.split(",") if h.strip()]
+            if hops:
+                return hops[-1]
         x_real_ip = (request.headers.get("X-Real-IP") or "").strip()
         if x_real_ip:
             return x_real_ip
@@ -70,10 +71,14 @@ def rate_limit(
         if not settings.rate_limit_enabled:
             return
 
-        effective_window = max(1, int(window_seconds or settings.rate_limit_window_seconds))
+        effective_window = max(1, window_seconds or settings.rate_limit_window_seconds)
         subject = _build_subject_key(request, key_mode)
         redis_key = f"daemon:rl:{scope}:{subject}"
-        count, retry_after = redis_manager.increment_rate_limit(redis_key, effective_window)
+        count, retry_after = await asyncio.to_thread(
+            redis_manager.increment_rate_limit,
+            redis_key,
+            effective_window,
+        )
 
         remaining = max(0, max_requests - count)
         rl_headers = {

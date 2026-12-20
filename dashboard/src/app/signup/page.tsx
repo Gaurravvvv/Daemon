@@ -27,6 +27,16 @@ import {
   RefreshIcon,
 } from "@/components/icons";
 
+function isSafeStudioRedirect(raw: string | null): raw is string {
+  return Boolean(
+    raw &&
+      !raw.startsWith("//") &&
+      (raw.startsWith("/orchestrator") ||
+        raw.startsWith("/worker") ||
+        raw.startsWith("/profile"))
+  );
+}
+
 function SignupInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -55,14 +65,11 @@ function SignupInner() {
 
   useEffect(() => {
     if (isClient && token && user) {
-      const dest =
-        redirectParam &&
-        (redirectParam.startsWith("/orchestrator") ||
-          redirectParam.startsWith("/worker"))
-          ? redirectParam
-          : user.default_role === "worker"
-            ? "/worker"
-            : "/orchestrator";
+      const dest = isSafeStudioRedirect(redirectParam)
+        ? redirectParam
+        : user.default_role === "worker"
+          ? "/worker"
+          : "/orchestrator";
       router.replace(dest);
     }
   }, [isClient, token, user, redirectParam, router]);
@@ -199,12 +206,12 @@ function SignupInner() {
 
       const targetRole: StudioRole = redirectParam?.startsWith("/worker")
         ? "worker"
-        : defaultRole;
+        : redirectParam?.startsWith("/orchestrator")
+          ? "orchestrator"
+          : defaultRole;
       setAuthSession(body.access_token, body.user, targetRole);
       router.push(
-        redirectParam &&
-          (redirectParam.startsWith("/orchestrator") ||
-            redirectParam.startsWith("/worker"))
+        isSafeStudioRedirect(redirectParam)
           ? redirectParam
           : targetRole === "worker"
             ? "/worker"
@@ -261,6 +268,15 @@ function SignupInner() {
   };
 
   const handleGoogleSignup = () => {
+    try {
+      if (isSafeStudioRedirect(redirectParam)) {
+        window.sessionStorage.setItem("daemon_oauth_redirect", redirectParam);
+      } else {
+        window.sessionStorage.removeItem("daemon_oauth_redirect");
+      }
+    } catch {
+      /* ignore sessionStorage restrictions */
+    }
     window.location.href = apiUrl(
       `/api/v1/auth/google/login?role=${encodeURIComponent(defaultRole)}`
     );

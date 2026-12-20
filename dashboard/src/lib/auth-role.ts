@@ -25,11 +25,32 @@ export interface AuthSession {
 const ROLE_STORAGE_KEY = "daemon_role";
 const JWT_STORAGE_KEY = "daemon_jwt_token";
 const USER_STORAGE_KEY = "daemon_auth_user";
+const API_TOKEN_STORAGE_KEY = "daemon_api_token";
+const JOB_TOKEN_STORAGE_PREFIX = "daemon_job_token_";
 const AUTH_CHANGE_EVENT = "daemon-auth-change";
 
 const EMPTY_SESSION: AuthSession = { token: null, user: null, role: null };
 let cachedRawTuple = "";
 let cachedSession: AuthSession = EMPTY_SESSION;
+
+function isJwtExpired(token: string): boolean {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3 || !parts[1]) {
+      return false;
+    }
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), "=");
+    const jsonStr = window.atob(padded);
+    const payload = JSON.parse(jsonStr) as { exp?: unknown };
+    if (typeof payload.exp === "number" && Number.isFinite(payload.exp)) {
+      return Date.now() / 1000 >= payload.exp;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 function readSessionSnapshot(): AuthSession {
   if (typeof window === "undefined") {
@@ -41,10 +62,19 @@ function readSessionSnapshot(): AuthSession {
     const rawRole = window.localStorage.getItem(ROLE_STORAGE_KEY) || "";
     const tupleKey = `${rawToken}\u0000${rawUser}\u0000${rawRole}`;
     if (tupleKey === cachedRawTuple) {
+      if (cachedSession.token && isJwtExpired(cachedSession.token)) {
+        cachedSession = EMPTY_SESSION;
+      }
       return cachedSession;
     }
 
     const token = rawToken.trim() || null;
+    if (!token || isJwtExpired(token)) {
+      cachedRawTuple = tupleKey;
+      cachedSession = EMPTY_SESSION;
+      return EMPTY_SESSION;
+    }
+
     let user: AuthUser | null = null;
     if (rawUser.trim()) {
       try {
@@ -134,6 +164,21 @@ export function clearAuthSession(): void {
     window.localStorage.removeItem(JWT_STORAGE_KEY);
     window.localStorage.removeItem(USER_STORAGE_KEY);
     window.localStorage.removeItem(ROLE_STORAGE_KEY);
+    window.localStorage.removeItem(API_TOKEN_STORAGE_KEY);
+    try {
+      const jobTokenKeys: string[] = [];
+      for (let i = 0; i < window.sessionStorage.length; i++) {
+        const key = window.sessionStorage.key(i);
+        if (key && key.startsWith(JOB_TOKEN_STORAGE_PREFIX)) {
+          jobTokenKeys.push(key);
+        }
+      }
+      for (const key of jobTokenKeys) {
+        window.sessionStorage.removeItem(key);
+      }
+    } catch {
+      /* ignore sessionStorage restrictions */
+    }
     emitAuthChange();
   } catch {
     /* ignore storage restrictions */

@@ -33,6 +33,7 @@ function statusChipClasses(status: JobStatus): string {
     case "processing":
       return "border-success-emerald/40 text-success-emerald bg-success-emerald/10";
     case "partitioning":
+    case "stitching":
       return "border-accent-indigo/40 text-accent-indigo bg-accent-indigo/10";
     case "failed":
       return "border-error-crimson/40 text-error-crimson bg-error-crimson/10";
@@ -59,12 +60,17 @@ export default function OrchestratorDashboard() {
 
   useEffect(() => {
     let cancelled = false;
+    let inFlight = false;
+    let activeController: AbortController | null = null;
 
     const fetchData = async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
+      activeController = new AbortController();
       try {
         const [jobsRes, workersRes] = await Promise.allSettled([
-          apiFetch("/api/v1/jobs?scope=mine"),
-          apiFetch("/api/v1/workers"),
+          apiFetch("/api/v1/jobs?scope=mine", { signal: activeController.signal }),
+          apiFetch("/api/v1/workers", { signal: activeController.signal }),
         ]);
         if (cancelled) return;
 
@@ -89,7 +95,12 @@ export default function OrchestratorDashboard() {
               `Failed to fetch jobs (HTTP ${jobsRes.value.status}).`
             );
           }
-        } else {
+        } else if (
+          !(
+            jobsRes.reason instanceof DOMException &&
+            jobsRes.reason.name === "AbortError"
+          )
+        ) {
           nextError = "Unable to reach orchestrator API for job status.";
         }
 
@@ -107,7 +118,13 @@ export default function OrchestratorDashboard() {
           } else if (!nextError) {
             nextError = `Worker telemetry returned HTTP ${workersRes.value.status}.`;
           }
-        } else if (!nextError) {
+        } else if (
+          !nextError &&
+          !(
+            workersRes.reason instanceof DOMException &&
+            workersRes.reason.name === "AbortError"
+          )
+        ) {
           nextError = "Unable to reach orchestrator API for worker telemetry.";
         }
 
@@ -118,6 +135,9 @@ export default function OrchestratorDashboard() {
         if (!cancelled) {
           setFetchError("Orchestrator API connection failed. Retrying...");
         }
+      } finally {
+        inFlight = false;
+        activeController = null;
       }
     };
 
@@ -125,6 +145,7 @@ export default function OrchestratorDashboard() {
     const interval = setInterval(fetchData, 4000);
     return () => {
       cancelled = true;
+      activeController?.abort();
       clearInterval(interval);
     };
   }, []);
@@ -165,7 +186,10 @@ export default function OrchestratorDashboard() {
 
   // Derived KPI counts
   const processingCount = activeJobs.filter(
-    (j) => j.status === "processing" || j.status === "partitioning"
+    (j) =>
+      j.status === "processing" ||
+      j.status === "partitioning" ||
+      j.status === "stitching"
   ).length;
   const completedCount = activeJobs.filter((j) => j.status === "completed").length;
   const haltedCount = activeJobs.filter((j) => j.status === "halted").length;
@@ -178,7 +202,12 @@ export default function OrchestratorDashboard() {
   const filteredJobs = activeJobs.filter((job) => {
     if (statusFilter !== "all") {
       if (statusFilter === "processing") {
-        if (job.status !== "processing" && job.status !== "partitioning") return false;
+        if (
+          job.status !== "processing" &&
+          job.status !== "partitioning" &&
+          job.status !== "stitching"
+        )
+          return false;
       } else if (job.status !== statusFilter) {
         return false;
       }
@@ -481,7 +510,11 @@ export default function OrchestratorDashboard() {
                                   : "w-1.5 h-1.5 rounded-full bg-current opacity-60"
                             }
                           />
-                          <span>{String(job.status || "unknown").toUpperCase()}</span>
+                          <span>
+                            {job.status === "stitching"
+                              ? "STITCHING DELIVERABLES..."
+                              : String(job.status || "unknown").toUpperCase()}
+                          </span>
                         </span>
                       </td>
                       <td className="px-4 py-3.5">

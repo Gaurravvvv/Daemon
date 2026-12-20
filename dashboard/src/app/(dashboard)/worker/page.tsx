@@ -34,6 +34,7 @@ function statusChipClasses(status: JobStatus): string {
     case "processing":
       return "border-success-emerald/40 text-success-emerald bg-success-emerald/10";
     case "partitioning":
+    case "stitching":
       return "border-accent-indigo/40 text-accent-indigo bg-accent-indigo/10";
     case "completed":
       return "border-primary/40 text-primary bg-primary/10";
@@ -83,12 +84,17 @@ export default function WorkerDashboard() {
 
   useEffect(() => {
     let cancelled = false;
+    let inFlight = false;
+    let activeController: AbortController | null = null;
 
     const fetchData = async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
+      activeController = new AbortController();
       try {
         const [jobsRes, workersRes] = await Promise.allSettled([
-          apiFetch("/api/v1/jobs"),
-          apiFetch("/api/v1/workers"),
+          apiFetch("/api/v1/jobs", { signal: activeController.signal }),
+          apiFetch("/api/v1/workers", { signal: activeController.signal }),
         ]);
         if (cancelled) return;
 
@@ -113,17 +119,34 @@ export default function WorkerDashboard() {
               `Failed to load pool workloads (HTTP ${jobsRes.value.status}).`
             );
           }
-        } else {
+        } else if (
+          !(
+            jobsRes.reason instanceof DOMException &&
+            jobsRes.reason.name === "AbortError"
+          )
+        ) {
           nextError = "Unable to reach orchestrator API. Retrying...";
         }
 
-        if (workersRes.status === "fulfilled" && workersRes.value.ok) {
-          const wdata = (await workersRes.value.json()) as {
-            workers?: WorkerNode[];
-          };
-          if (!cancelled) {
-            setOnlineWorkers(Array.isArray(wdata?.workers) ? wdata.workers : []);
+        if (workersRes.status === "fulfilled") {
+          if (workersRes.value.ok) {
+            const wdata = (await workersRes.value.json()) as {
+              workers?: WorkerNode[];
+            };
+            if (!cancelled) {
+              setOnlineWorkers(Array.isArray(wdata?.workers) ? wdata.workers : []);
+            }
+          } else if (!nextError) {
+            nextError = `Worker telemetry returned HTTP ${workersRes.value.status}.`;
           }
+        } else if (
+          !nextError &&
+          !(
+            workersRes.reason instanceof DOMException &&
+            workersRes.reason.name === "AbortError"
+          )
+        ) {
+          nextError = "Unable to reach orchestrator API for worker telemetry.";
         }
 
         if (!cancelled) {
@@ -135,6 +158,9 @@ export default function WorkerDashboard() {
           setFetchError("Unable to reach orchestrator API. Retrying...");
           setIsLoading(false);
         }
+      } finally {
+        inFlight = false;
+        activeController = null;
       }
     };
 
@@ -142,6 +168,7 @@ export default function WorkerDashboard() {
     const interval = setInterval(fetchData, 3000);
     return () => {
       cancelled = true;
+      activeController?.abort();
       clearInterval(interval);
     };
   }, []);
