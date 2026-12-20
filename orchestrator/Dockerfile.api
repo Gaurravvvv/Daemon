@@ -7,15 +7,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN groupadd -g 10001 daemon && \
-    useradd -u 10001 -g daemon -m -s /bin/sh daemon
+RUN groupadd -g 10001 appuser && \
+    useradd -u 10001 -g appuser -m -s /bin/sh appuser
 
 COPY requirements-api.txt .
 RUN pip install --no-cache-dir -r requirements-api.txt
 
-COPY --chown=daemon:daemon . .
+COPY --chown=appuser:appuser . .
 
-USER daemon
+USER appuser
 
 EXPOSE 8000
 

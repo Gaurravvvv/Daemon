@@ -5,8 +5,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN groupadd -g 10001 daemon && \
-    useradd -u 10001 -g daemon -m -s /bin/sh daemon
+RUN groupadd -g 10001 appuser && \
+    useradd -u 10001 -g appuser -m -s /bin/sh appuser
 
 # Install CPU-only PyTorch explicitly from the CPU index to avoid multi-GB CUDA wheel bloat
 RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch>=2.5.1,<3.0.0"
@@ -14,9 +14,9 @@ RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY --chown=daemon:daemon . .
+COPY --chown=appuser:appuser . .
 
-USER daemon
+USER appuser
 
 EXPOSE 8000
 
