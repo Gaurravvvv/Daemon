@@ -4,11 +4,13 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { apiFetch } from "@/lib/api";
 import {
+  PASSWORD_REQUIREMENTS_HINT,
   clearAuthSession,
   setStoredRole,
   type StudioRole,
   updateStoredAuthUser,
   useAuthSession,
+  validatePasswordStrength,
 } from "@/lib/auth-role";
 import { formatApiErrorDetail } from "@/lib/types";
 import {
@@ -144,8 +146,9 @@ export default function ProfilePage() {
       setPasswordError("Please enter your current password.");
       return;
     }
-    if (newPassword.length < 8) {
-      setPasswordError("New password must be at least 8 characters.");
+    const pwIssue = validatePasswordStrength(newPassword);
+    if (pwIssue) {
+      setPasswordError(pwIssue);
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -492,6 +495,9 @@ export default function ProfilePage() {
               required
               className="w-full h-10 bg-surface-container border border-border-base rounded-[8px] px-3 text-sm text-foreground focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary transition-all"
             />
+            <p className="text-[11px] text-secondary mt-1.5 leading-snug">
+              {PASSWORD_REQUIREMENTS_HINT}
+            </p>
           </div>
 
           <div>

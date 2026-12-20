@@ -184,3 +184,28 @@ export function useIsClient(): boolean {
     () => false
   );
 }
+
+export const PASSWORD_REQUIREMENTS_HINT =
+  "Min 8 characters with uppercase, lowercase, number, and symbol (e.g. !@#$%).";
+
+export function validatePasswordStrength(password: string): string | null {
+  if (password.length < 8) {
+    return "Password must be at least 8 characters long.";
+  }
+  if (/[\x00-\x1F\x7F]/.test(password)) {
+    return "Password cannot contain control characters.";
+  }
+  if (!/[A-Z]/.test(password)) {
+    return "Password must include at least one uppercase letter (A-Z).";
+  }
+  if (!/[a-z]/.test(password)) {
+    return "Password must include at least one lowercase letter (a-z).";
+  }
+  if (!/[0-9]/.test(password)) {
+    return "Password must include at least one number (0-9).";
+  }
+  if (!/[^A-Za-z0-9\s]/.test(password)) {
+    return "Password must include at least one symbol (e.g. !@#$%).";
+  }
+  return null;
+}

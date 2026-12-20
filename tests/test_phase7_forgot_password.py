@@ -110,8 +110,8 @@ def test_forgot_password_resets_local_account_and_enforces_lockout(forgot_env):
         json={
             "email": "gaurav@example.com",
             "otp": "999999" if otp != "999999" else "111111",
-            "new_password": "newpassword123",
-            "confirm_password": "newpassword123",
+            "new_password": "NewPassword123!",
+            "confirm_password": "NewPassword123!",
         },
     )
     assert bad.status_code == 400
@@ -123,8 +123,8 @@ def test_forgot_password_resets_local_account_and_enforces_lockout(forgot_env):
         json={
             "email": "gaurav@example.com",
             "otp": otp,
-            "new_password": "newpassword123",
-            "confirm_password": "newpassword123",
+            "new_password": "NewPassword123!",
+            "confirm_password": "NewPassword123!",
         },
     )
     assert ok.status_code == 200
@@ -138,7 +138,7 @@ def test_forgot_password_resets_local_account_and_enforces_lockout(forgot_env):
     assert old_login.status_code == 401
     new_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "gaurav@example.com", "password": "newpassword123"},
+        json={"email": "gaurav@example.com", "password": "NewPassword123!"},
     )
     assert new_login.status_code == 200
 
@@ -170,8 +170,8 @@ def test_oauth_only_user_can_set_password_via_forgot_password(forgot_env):
         json={
             "email": "oauth@example.com",
             "otp": otp,
-            "new_password": "mypassword123",
-            "confirm_password": "mypassword123",
+            "new_password": "MyPassword123!",
+            "confirm_password": "MyPassword123!",
         },
     )
     assert ok.status_code == 200
@@ -182,6 +182,43 @@ def test_oauth_only_user_can_set_password_via_forgot_password(forgot_env):
 
     login = client.post(
         "/api/v1/auth/login",
-        json={"email": "oauth@example.com", "password": "mypassword123"},
+        json={"email": "oauth@example.com", "password": "MyPassword123!"},
     )
     assert login.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "weak_pw",
+    [
+        "lowercase123!",  # missing uppercase
+        "UPPERCASE123!",  # missing lowercase
+        "NoDigitsHere!",  # missing digit
+        "NoSymbol12345",  # missing symbol
+        "Bad\x00Pass123!",  # control character
+    ],
+)
+def test_password_complexity_enforced_on_signup_and_reset(forgot_env, weak_pw):
+    client, _, _ = forgot_env
+    s_res = client.post(
+        "/api/v1/auth/signup",
+        json={
+            "first_name": "Test",
+            "last_name": "User",
+            "email": "weak@example.com",
+            "password": weak_pw,
+            "confirm_password": weak_pw,
+            "default_role": "orchestrator",
+        },
+    )
+    assert s_res.status_code == 422
+
+    r_res = client.post(
+        "/api/v1/auth/reset-password",
+        json={
+            "email": "weak@example.com",
+            "otp": "123456",
+            "new_password": weak_pw,
+            "confirm_password": weak_pw,
+        },
+    )
+    assert r_res.status_code == 422

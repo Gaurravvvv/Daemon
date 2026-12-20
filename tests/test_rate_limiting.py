@@ -150,14 +150,14 @@ def test_user_or_ip_isolates_authenticated_users(rate_limit_client):
         res = client.post(
             "/api/v1/auth/password",
             headers={"Authorization": f"Bearer {tok1}"},
-            json={"current_password": "old", "new_password": "newpass123", "confirm_password": "newpass123"},
+            json={"current_password": "old", "new_password": "NewPass123!", "confirm_password": "NewPass123!"},
         )
         assert res.status_code in (401, 404)
 
     blocked_u1 = client.post(
         "/api/v1/auth/password",
         headers={"Authorization": f"Bearer {tok1}"},
-        json={"current_password": "old", "new_password": "newpass123", "confirm_password": "newpass123"},
+        json={"current_password": "old", "new_password": "NewPass123!", "confirm_password": "NewPass123!"},
     )
     assert blocked_u1.status_code == 429
 
@@ -165,7 +165,7 @@ def test_user_or_ip_isolates_authenticated_users(rate_limit_client):
     allowed_u2 = client.post(
         "/api/v1/auth/password",
         headers={"Authorization": f"Bearer {tok2}"},
-        json={"current_password": "old", "new_password": "newpass123", "confirm_password": "newpass123"},
+        json={"current_password": "old", "new_password": "NewPass123!", "confirm_password": "NewPass123!"},
     )
     assert allowed_u2.status_code != 429
 

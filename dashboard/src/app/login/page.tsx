@@ -6,10 +6,12 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { apiFetch, apiUrl } from "@/lib/api";
 import {
   type AuthUser,
+  PASSWORD_REQUIREMENTS_HINT,
   type StudioRole,
   setAuthSession,
   useAuthSession,
   useIsClient,
+  validatePasswordStrength,
 } from "@/lib/auth-role";
 import { formatApiErrorDetail } from "@/lib/types";
 import { StudioHeader } from "@/components/studio-header";
@@ -204,8 +206,9 @@ function LoginInner() {
       setError("Please enter the 6-digit numeric reset code.");
       return;
     }
-    if (newPassword.length < 8) {
-      setError("New password must be at least 8 characters long.");
+    const pwIssue = validatePasswordStrength(newPassword);
+    if (pwIssue) {
+      setError(pwIssue);
       return;
     }
     if (newPassword !== confirmNewPassword) {
@@ -509,6 +512,9 @@ function LoginInner() {
                   placeholder="Enter new password"
                   className="w-full h-10 bg-surface border border-border-base px-3 text-sm font-sans text-foreground rounded-[8px] focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary"
                 />
+                <p className="text-[11px] text-secondary leading-snug">
+                  {PASSWORD_REQUIREMENTS_HINT}
+                </p>
               </div>
 
               <div className="space-y-1.5">

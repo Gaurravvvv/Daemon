@@ -6,10 +6,12 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { apiFetch, apiUrl } from "@/lib/api";
 import {
   type AuthUser,
+  PASSWORD_REQUIREMENTS_HINT,
   type StudioRole,
   setAuthSession,
   useAuthSession,
   useIsClient,
+  validatePasswordStrength,
 } from "@/lib/auth-role";
 import { formatApiErrorDetail } from "@/lib/types";
 import { StudioHeader } from "@/components/studio-header";
@@ -85,8 +87,9 @@ function SignupInner() {
       setError("Please enter a valid email address.");
       return;
     }
-    if (password.length < 8) {
-      setError("Password must be at least 8 characters long.");
+    const pwIssue = validatePasswordStrength(password);
+    if (pwIssue) {
+      setError(pwIssue);
       return;
     }
     if (password !== confirmPassword) {
@@ -428,6 +431,10 @@ function SignupInner() {
                     </div>
                   </div>
                 </div>
+
+                <p className="text-[11px] text-secondary leading-snug">
+                  {PASSWORD_REQUIREMENTS_HINT}
+                </p>
 
                 <div>
                   <span className="block micro-label text-secondary mb-1">

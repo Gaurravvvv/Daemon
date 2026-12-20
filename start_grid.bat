@@ -102,11 +102,11 @@ if defined MINIO_PUBLIC_URL (
     echo [OK] Presigned MinIO public endpoint: %MINIO_PUBLIC_URL%
 )
 if defined VENV_ACTIVATE (
-    start "DaeMon Orchestrator API" cmd /k "cd /d "%~dp0orchestrator" && call "%VENV_ACTIVATE%" && set ORCHESTRATOR_ROLE=api && set COORDINATOR_ASYNC_DISPATCH=true && python -m uvicorn api_main:app --reload --host 0.0.0.0 --port 8000"
-    start "DaeMon Orchestrator Coordinator" cmd /k "cd /d "%~dp0orchestrator" && call "%VENV_ACTIVATE%" && set ORCHESTRATOR_ROLE=coordinator && set COORDINATOR_PORT=8001 && python -m uvicorn coordinator_main:app --host 0.0.0.0 --port 8001"
+    start "DaeMon Orchestrator API" cmd /k "cd /d "%~dp0orchestrator" && call "%VENV_ACTIVATE%" && set "ORCHESTRATOR_ROLE=api" && set "COORDINATOR_ASYNC_DISPATCH=true" && python -m uvicorn api_main:app --host 0.0.0.0 --port 8000"
+    start "DaeMon Orchestrator Coordinator" cmd /k "cd /d "%~dp0orchestrator" && call "%VENV_ACTIVATE%" && set "ORCHESTRATOR_ROLE=coordinator" && set "COORDINATOR_PORT=8001" && python -m uvicorn coordinator_main:app --host 0.0.0.0 --port 8001"
 ) else (
-    start "DaeMon Orchestrator API" cmd /k "cd /d "%~dp0orchestrator" && set ORCHESTRATOR_ROLE=api && set COORDINATOR_ASYNC_DISPATCH=true && python -m uvicorn api_main:app --reload --host 0.0.0.0 --port 8000"
-    start "DaeMon Orchestrator Coordinator" cmd /k "cd /d "%~dp0orchestrator" && set ORCHESTRATOR_ROLE=coordinator && set COORDINATOR_PORT=8001 && python -m uvicorn coordinator_main:app --host 0.0.0.0 --port 8001"
+    start "DaeMon Orchestrator API" cmd /k "cd /d "%~dp0orchestrator" && set "ORCHESTRATOR_ROLE=api" && set "COORDINATOR_ASYNC_DISPATCH=true" && python -m uvicorn api_main:app --host 0.0.0.0 --port 8000"
+    start "DaeMon Orchestrator Coordinator" cmd /k "cd /d "%~dp0orchestrator" && set "ORCHESTRATOR_ROLE=coordinator" && set "COORDINATOR_PORT=8001" && python -m uvicorn coordinator_main:app --host 0.0.0.0 --port 8001"
 )
 
 :: 4. Start Next.js Dashboard Frontend
@@ -161,7 +161,7 @@ exit /b 0
 
 :free_port
 set "TARGET_PORT=%~1"
-powershell -NoProfile -Command "$p = [int]%TARGET_PORT%; $portPids = @(Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | Where-Object { $_ -gt 0 }); if ($portPids.Count -gt 0) { Write-Host ('[..] Port ' + $p + ' is in use (PID ' + ($portPids -join ', ') + '). Freeing...'); foreach ($id in $portPids) { & taskkill /F /T /PID $id *> $null }; for ($i = 0; $i -lt 20; $i++) { Start-Sleep -Milliseconds 200; if (-not (Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue)) { Write-Host ('[OK] Port ' + $p + ' is now free.'); break } }; if (Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue) { Write-Host ('[ERROR] Could not free port ' + $p + '.'); exit 1 } }"
+powershell -NoProfile -Command "$p = [int]%TARGET_PORT%; $portPids = @(Get-NetTCPConnection -LocalPort $p -State Listen,Bound -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | Where-Object { $_ -gt 0 }); if ($portPids.Count -gt 0) { Write-Host ('[..] Port ' + $p + ' is in use (PID ' + ($portPids -join ', ') + '). Freeing...'); foreach ($id in $portPids) { & taskkill /F /T /PID $id *> $null }; for ($i = 0; $i -lt 20; $i++) { Start-Sleep -Milliseconds 200; if (-not (Get-NetTCPConnection -LocalPort $p -State Listen,Bound -ErrorAction SilentlyContinue)) { Write-Host ('[OK] Port ' + $p + ' is now free.'); break } }; if (Get-NetTCPConnection -LocalPort $p -State Listen,Bound -ErrorAction SilentlyContinue) { Write-Host ('[ERROR] Could not free port ' + $p + '.'); exit 1 } }"
 exit /b %errorlevel%
 
 :verify_orchestrator_reqs
